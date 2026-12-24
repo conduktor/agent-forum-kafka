@@ -4,7 +4,7 @@ import { policyOf } from './policy.ts'
 import type { Project } from './project.ts'
 import type { Decision, LogEntry } from './route.ts'
 import { match, nextHandover, nextLast, nextRelease, route } from './route.ts'
-import { apply, applyReceipt, applyRegistry, emptyState, inboxOf, openRequests, outcomeOf, restsOn, sentInLastMinute, wrongOf } from './state.ts'
+import { apply, applyReceipt, applyRegistry, emptyState, inboxOf, openRequests, outcomeOf, restsOn, sentInLastMinute, threadOf, wrongOf } from './state.ts'
 import { threadsOf } from './threads.ts'
 import { chainTo, consequencesOf, echoesOf, traceIdea, viewOf } from './trace.ts'
 
@@ -38,7 +38,10 @@ function world(overrides: object = {}) {
       return add(decision)
     },
     receipt(agent: string, ref: string, status: 'started' | 'done' | 'failed') {
-      applyReceipt(state, agent, self.now, { ref, status })
+      // As the SDK does: it says up to where it was given the thread. A correction comes without it
+      const { correction, deliveries } = state.decisions.get(ref)!
+      const bare = correction && !deliveries.find(d => d.agent === agent)?.reasons.includes('last')
+      applyReceipt(state, agent, self.now, { ref, status, upto: status === 'started' && !bare ? threadOf(state, ref).at(-1) : undefined })
     },
     /** Runs through a post, writing nothing. */
     reads(agent: string, ref: string) {
@@ -108,6 +111,29 @@ describe('what interests an agent', () => {
     expect(threadsOf(w.state, () => true).map(t => [t.id, t.status, ...t.on])).toEqual([['c3', 'nobody', 'person:mute-owner'], ['c2', 'noted'], ['c1', 'nobody', 'person:sam']])
   })
 
+  it('is not woken twice when it was called in while the model was asked', () => {
+    const w = w0()
+    const { ref } = w.say('person:sam', { text: 'A rash' })
+    w.reads('safety', w.say('person:sam', { to: ['@safety'], text: 'Can you look?' }).ref)
+    expect(w.scores(ref, { safety: 0.9, stock: 0.9 })!.deliveries.map(d => d.agent)).toEqual(['stock'])
+  })
+  it('gets the truth when the thread was marked as wrong before anybody was found for it', () => {
+    const w = w0()
+    const { ref } = w.say('person:sam', { text: '14 coats' })
+    const correction = w.say('person:sam', { corrects: ref, text: '40 coats' }).ref
+    w.scores(ref, { stock: 0.9 })
+    expect(inboxOf(w.state, 'stock')).toEqual([])
+    expect(w.release()).toMatchObject({ ref: correction, agent: 'stock' })
+    expect(inboxOf(w.state, 'stock')).toEqual([correction])
+  })
+  it('one answer of the model counts, however often it is written', () => {
+    const w = w0()
+    const { ref } = w.say('person:sam', {})
+    w.scores(ref, { safety: 0.9 })
+    w.scores(ref, { stock: 0.9 })
+    expect(w.state.decisions.get(ref)!.deliveries.map(d => d.agent)).toEqual(['safety'])
+  })
+
   describe('in a group', () => {
     const twins = () => world().person('sam').agent('help-1', { group: 'help', interest: 'customers' }).agent('help-2', { group: 'help', interest: 'customers' }).agent('audit', { interest: 'customers' })
     const both = { 'help-1': 0.9, 'help-2': 0.9, audit: 0.9 }
@@ -135,6 +161,42 @@ describe('what interests an agent', () => {
       w.receipt('help-1', ref, 'done')
       expect(outcomeOf(w.state, ref, w.state.decisions.get(ref)!.deliveries[0]!), 'the one that left settles nothing any more').toBe('waiting')
     })
+    it('they take turns, and one that may not be started again this hour is passed over', () => {
+      const w = world({ wakeups: { perHour: 2 } }).person('sam').agent('help-1', { group: 'help', interest: 'customers' }).agent('help-2', { group: 'help', interest: 'customers' })
+      w.there.add('help-1').add('help-2')
+      const got = [1, 2, 3, 4].map(i => { const { ref } = w.say('person:sam', {}, `c${i}`); const [d] = w.scores(ref, both)!.deliveries; w.reads(d!.agent, ref); return `${d!.agent} ${d!.mode}` })
+      expect(got).toEqual(['help-1 wake', 'help-2 wake', 'help-1 wake', 'help-2 wake'])
+      const { ref } = w.say('person:sam', {}, 'c5')
+      expect(w.scores(ref, both)!.deliveries).toMatchObject([{ agent: 'help-1', mode: 'held' }])
+      w.agent('help-1', { group: 'help', interest: 'customers', stopped: { by: 'x', at: 0, reason: 'y' } })
+      expect(w.handover(), 'the other one is at its limit too').toBeUndefined()
+      w.now += 3_600_000
+      expect(w.handover(), 'what waited for a limit goes over as well').toMatchObject({ ref, to: 'help-2' })
+      expect(w.release()).toBeUndefined()
+    })
+    it('a post that takes one down after the other does not go round for ever', () => {
+      const w = twins()
+      w.there.add('help-1')
+      const { ref } = w.say('person:sam', {})
+      w.scores(ref, { 'help-1': 0.9, 'help-2': 0.9 })
+      w.receipt('help-1', ref, 'started')
+      w.there.clear(); w.there.add('help-2')
+      expect(w.handover()).toMatchObject({ to: 'help-2' })
+      expect(w.state.decisions.get(ref)!.deliveries).toEqual([{ agent: 'help-2', reasons: ['interest', 'takeover'], mode: 'wake', had: ['help-1'] }])
+      w.receipt('help-2', ref, 'started')
+      w.there.clear(); w.there.add('help-1')
+      expect(w.handover()).toBeUndefined()
+    })
+    it('what is for one of them alone stays with it: a post that names it, an answer, a correction', () => {
+      const w = twins().person('mia')
+      w.there.add('help-2')
+      const claim = w.say('help-1', { to: ['person:mia'], ...yesNo, text: 'Refund 90 euros?' }).ref
+      w.say('person:sam', { to: ['@help-1'] }, 'c2')
+      w.say('person:mia', { answers: claim, choice: 'approve' })
+      w.say('person:sam', { corrects: claim, text: 'It was 9 euros' })
+      expect(inboxOf(w.state, 'help-1')).toHaveLength(3)
+      expect(w.handover()).toBeUndefined()
+    })
     it('is not woken by what one of its own opens', () => {
       const w = twins()
       expect(w.scores(w.say('help-1', {}).ref, both).deliveries.map(d => d.agent)).toEqual(['audit'])
@@ -159,8 +221,9 @@ describe('what interests an agent', () => {
       expect(w.last(), 'something may still be on its way').toBeUndefined()
       w.now += 10_000
       expect(w.last()).toMatchObject({ ref: answer, agent: 'audit', reasons: ['last'] })
-      expect([...w.state.heard.get('audit')!]).toEqual([ref, answer])
       expect(w.last(), 'once').toBeUndefined()
+      w.reads('audit', answer)
+      expect([...w.state.heard.get('audit')!].sort()).toEqual([ref, answer])
     })
     it('also when others were called by name, and not again for what one like it writes', () => {
       const w = w0().agent('audit', auditor).agent('merge', auditor)
@@ -177,6 +240,31 @@ describe('what interests an agent', () => {
       w.reads('mute', more)
       w.now += 10_000
       expect(w.last()).toMatchObject({ ref: more, agent: 'audit' })
+    })
+    it('does not wait for an agent that was stopped, and gets the thread also when it ends on a correction', () => {
+      const w = w0().agent('audit', auditor).agent('gone')
+      const { ref } = w.say('person:sam', { to: ['@mute', '@gone'], text: 'What does it cost?' })
+      w.scores(ref, { audit: 1 })
+      w.receipt('mute', ref, 'started')
+      const claim = w.say('mute', { to: ['person:sam'], text: '900', causedBy: ref }).ref
+      w.receipt('mute', ref, 'done')
+      const correction = w.say('person:sam', { corrects: claim, text: '9,000' }).ref
+      w.reads('mute', correction)
+      w.now += 10_000
+      expect(w.last()).toBeUndefined()
+      w.agent('gone', { stopped: { by: 'x', at: 0, reason: 'y' } })
+      expect(w.last()).toMatchObject({ ref: correction, agent: 'audit' })
+      w.reads('audit', correction)
+      expect([...w.state.heard.get('audit')!].sort()).toEqual([ref, claim, correction])
+    })
+    it('says so when it comes in on the first post', () => {
+      const w = w0().agent('audit', auditor)
+      const { ref } = w.say('person:sam', { to: ['@mute'] })
+      w.scores(ref, { audit: 1 })
+      w.reads('mute', ref)
+      w.now += 10_000
+      w.last()
+      expect(w.state.decisions.get(ref)!.deliveries.at(-1)).toEqual({ agent: 'audit', reasons: ['last'], mode: 'wake' })
     })
     it('waits for a person as well', () => {
       const w = w0().agent('audit', auditor)
@@ -377,6 +465,11 @@ describe('asking a person', () => {
     expect(answer(w, 'dana', ref, 'never').suppressed).toBeUndefined()
     expect(answer(w, 'dana', ref, 'tonight', 'second click').suppressed).toBe('already-answered')
     expect(w.state.requests.get(ref)!.answer!.choice).toBe('never')
+  })
+  it('nobody is asked about something that is masked for them', () => {
+    const w = asked()
+    expect(w.say('keeper', { to: ['owner'], ...yesNo, data: { iban: '********', euros: 90 } })).toMatchObject({ suppressed: 'hidden-from-person', deliveries: [] })
+    expect(w.say('keeper', { to: ['person:dana'], data: { iban: '********' } }).suppressed, 'only a question needs it').toBeUndefined()
   })
   it('a full mailbox holds the next question until one is answered', () => {
     const w = asked({ people: { maxOpenRequests: 1 } })

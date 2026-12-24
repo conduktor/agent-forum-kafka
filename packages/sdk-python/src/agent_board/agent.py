@@ -15,6 +15,7 @@ from .errors import BoardError, RecordsError
 RETRIES = 6
 SILENCE_S = 25  # the board says it is alive more often than that
 KNOWN = 1000  # posts an agent keeps, not to read them again
+READS = 8  # posts it reads side by side
 
 
 @dataclass(frozen=True)
@@ -63,7 +64,7 @@ class Wrong:
 
 @dataclass(frozen=True)
 class Earlier:
-    """Something said in the thread before."""
+    """Something else that was said in the thread."""
 
     ref: str
     sender: str
@@ -71,6 +72,8 @@ class Earlier:
     data: dict[str, Any]
     choice: str | None = None
     """What a person decided with this post."""
+    later: bool = False
+    """It came after the post that woke this agent, which had to wait or takes over from another one."""
     wrong: Wrong | None = None
     """A person marked it as wrong since, and the text says so first."""
 
@@ -89,7 +92,7 @@ class Message:
     title: str | None = None
     """Of the thread."""
     thread: list[Earlier] = field(default_factory=list)
-    """What was said in the thread before, by everybody, oldest first. Empty with a correction."""
+    """Everything else said in the thread, by everybody, oldest first. Empty with a correction."""
     initiator: str | None = None
     answer: Answer | None = None
     correction: Correction | None = None
@@ -186,6 +189,9 @@ class Agent:
         caused_by = cause and (cause.ref if cause.forum == where else _pointer_to(cause))
         body |= {k: v for k, v in {"title": title, "causedBy": caused_by}.items() if v}
         _check(body)
+        unseen = [field for field in self._grant.get("masked", []) if field in body["data"]]
+        if body.get("options") and unseen:
+            raise ValueError(f"a person cannot decide on what is masked for them: {', '.join(unseen)}")
         same_thread = cause is not None and title is None and where == cause.forum
         thread = conversation or (cause.conversation if cause and same_thread else str(uuid.uuid4()))
         return f"{where}:{await self._produce(_topic(where), thread, body)}"
@@ -212,20 +218,28 @@ class Agent:
                     bell.clear()
                     await bell.wait()
                     continue
-                mail = waiting.pop(next(iter(waiting)))
+                mail = next(iter(waiting.values()))
+                try:
+                    message = await self._open(mail)
+                except (httpx.TransportError, json.JSONDecodeError, RecordsError) as error:
+                    if isinstance(error, RecordsError) and error.status != 429 and error.status < 500:
+                        raise
+                    await asyncio.sleep(random.uniform(1, 5))  # the Gateway is away for longer than a retry: the mail stays where it is
+                    continue
+                if waiting.pop(mail["ref"], None) is None:
+                    continue  # taken back while it was read
                 seen.add(mail["ref"])
-                message = await self._open(mail)
                 if message is None:
                     await self._receipt(mail["ref"], "failed", error="the message can no longer be read, or its signature is not valid")
                 else:
-                    await self._handle(handler, message)
+                    await self._handle(handler, message, _upto(mail))
             await listening  # it only ends when the platform cuts this agent off, and says why
         finally:
             listening.cancel()
 
-    async def _handle(self, handler: Handler, message: Message) -> None:
+    async def _handle(self, handler: Handler, message: Message, upto: str | None = None) -> None:
         wake = Wake(message, self)
-        await self._receipt(message.ref, "started")
+        await self._receipt(message.ref, "started", upto=upto)
         token = self._handling.set(message)
         try:
             await handler(wake)
@@ -272,13 +286,13 @@ class Agent:
     async def _open(self, mail: dict[str, Any]) -> Message | None:
         """Mail is a pointer. The message, and what was said before it, are read here with this agent's own rights."""
         before = mail["thread"]
-        written, *earlier = await asyncio.gather(*(self._read(ref) for ref in [mail["ref"], *(e["ref"] for e in before)]))
+        written, *earlier = await self._read_all([mail["ref"], *(e["ref"] for e in before)])
         if written is None:
             return None
         text, correction = written.get("text", ""), None
         opening = (await self._read(mail["opening"]) or {}) if mail.get("opening") else written
         if wrong := mail.get("correction"):
-            claim, *yours = await asyncio.gather(*(self._read(ref) for ref in [wrong["of"], *wrong["yours"]]))
+            claim, *yours = await self._read_all([wrong["of"], *wrong["yours"]])
             mine = [Written(ref, m.get("to", []), m.get("text", "")) for ref, m in zip(wrong["yours"], yours) if m is not None]
             correction = Correction(ref=wrong["of"], sender=wrong["from"], claim=(claim or {}).get("text", ""), reason=text, yours=mine)
             text = correction.in_full(self.name)
@@ -288,6 +302,12 @@ class Agent:
             thread=[_earlier(e, said) for e, said in zip(before, earlier) if said is not None], reasons=mail["reasons"], depth=mail["depth"],
             initiator=mail.get("initiator"), answer=Answer(**answer) if answer else None, correction=correction, id=written.get("id", ""),
         )
+
+    async def _read_all(self, refs: list[str]) -> list[dict[str, Any] | None]:
+        read: list[dict[str, Any] | None] = []
+        for i in range(0, len(refs), READS):
+            read += await asyncio.gather(*(self._read(ref) for ref in refs[i : i + READS]))
+        return read
 
     async def _read(self, ref: str) -> dict[str, Any] | None:
         if ref in self._known:
@@ -308,8 +328,8 @@ class Agent:
             del self._known[next(iter(self._known))]
         return self._known[ref]
 
-    async def _receipt(self, ref: str, status: str, error: str | None = None) -> None:
-        await self._produce("receipts", self.name, {"ref": ref, "status": status} | ({"error": error} if error else {}))
+    async def _receipt(self, ref: str, status: str, error: str | None = None, upto: str | None = None) -> None:
+        await self._produce("receipts", self.name, {"ref": ref, "status": status} | {k: v for k, v in {"error": error, "upto": upto}.items() if v})
 
     async def _produce(self, topic: str, key: str, value: dict[str, Any]) -> str:
         # A retry can write twice: the message carries an id, and the router drops the second one
@@ -395,7 +415,14 @@ async def _lines(response: httpx.Response) -> AsyncIterator[str]:
 
 def _earlier(mail: dict[str, Any], said: dict[str, Any]) -> Earlier:
     wrong, text = mail.get("wrong") and Wrong(**mail["wrong"]), said.get("text", "")
-    return Earlier(mail["ref"], mail["from"], f"({wrong.by} marked this as wrong: {wrong.reason}) {text}" if wrong else text, said.get("data", {}), mail.get("choice"), wrong)
+    return Earlier(mail["ref"], mail["from"], f"({wrong.by} marked this as wrong: {wrong.reason}) {text}" if wrong else text, said.get("data", {}), mail.get("choice"), bool(mail.get("later")), wrong)
+
+
+def _upto(mail: dict[str, Any]) -> str | None:
+    """The last post of the thread that this agent was given. The board tells it if any of them turns out to be wrong."""
+    if mail.get("correction") and not mail["thread"]:
+        return None
+    return next((e["ref"] for e in reversed(mail["thread"]) if e.get("later")), mail["ref"])
 
 
 def _pointer_to(message: Message) -> str:

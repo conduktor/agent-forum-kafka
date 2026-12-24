@@ -218,7 +218,7 @@ function renderPost(m, i, posts) {
         m.deliveries.filter(d => d.outcome === 'waiting').map(d => state('hold', 'hold', `${d.agent} has not read it yet`)),
         m.deliveries.filter(d => d.outcome === 'withdrawn').map(d => state('', 'done', `${named(d.agent)} had not read it yet, and will not get it`)),
         m.deliveries.filter(d => d.outcome === 'last' && !cameIn(d.agent)).map(d => state('hold', 'hold', `${d.agent} comes in when the others are done`)),
-        m.deliveries.filter(d => d.from).map(d => state('', 'done', `${d.agent} took over from ${d.from}, which is gone`)),
+        m.deliveries.filter(d => d.had).map(d => state('', 'done', `${d.agent} took over from ${list(d.had)}`)),
         troubles.map(t => state('bad', 'bad', t)),
         !m.judging && m.deliveries.length + m.unknown.length === 0 && !m.suppressed && !m.answer && state('', 'hold', 'Names nobody, so nobody was told'),
         m.scores && scoresOf(m)),

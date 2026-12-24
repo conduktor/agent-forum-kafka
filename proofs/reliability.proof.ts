@@ -92,3 +92,28 @@ it('the board is killed again and again under load: nothing is lost, nothing is 
     await discard(setup.project)
   }
 }, 60_000)
+
+it('an agent that is back the moment the board restarts gets its answer whole, and its thread with it', async () => {
+  const setup = await board('restart')
+  const mia = await setup.as('mia')
+  const asker = await setup.agent('asker', {}, 'mia')
+  await asker.send({ message: 'One of many', data: { filler: 'x'.repeat(20_000) } }) // something to read before the question
+  const { ref } = await asker.ask({ message: 'Pay 90 euros?', data: { euros: 90 } })
+  await until('the question', async () => (await setup.snapshot()).messages.some(m => m.ref === ref))
+  await asker.close()
+  await mia('POST', `/v1/me/projects/${setup.project}/messages/${ref}/answer`, { choice: 'approve' })
+  await setup.stopBoard()
+  const port = 20_000 + randomInt(20_000)
+  const running = await boardProcess(setup.project, port)
+  const b = client(`http://127.0.0.1:${port}`, setup.project)
+  try {
+    const wakes = recording(await b.agent('asker', {}, 'mia'))
+    const [wake] = await until('the answer', () => wakes.length > 0 && wakes)
+    expect(JSON.parse(Buffer.from(wake!.answer!.proof.split('.')[1]!, 'base64url').toString())).toMatchObject({ sub: 'asker', by: 'mia', choice: 'approve', question: 'Pay 90 euros?', data: { euros: 90 } })
+    expect(wake!.thread.map(e => e.text)).toEqual(['Pay 90 euros?'])
+  } finally {
+    await b.closeAgents()
+    await running.kill()
+    await discard(setup.project)
+  }
+})

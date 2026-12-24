@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { Access } from './records.ts'
-import { fetchPage, produce, RecordsError } from './records.ts'
+import { fetchPage, isTransient, produce, RecordsError } from './records.ts'
 
 export { RecordsError } from './records.ts'
 
@@ -10,6 +10,8 @@ export { RecordsError } from './records.ts'
 const SILENCE_MS = 25_000
 /** Posts an agent keeps, not to read them again. */
 const KNOWN = 1000
+/** Posts it reads side by side. */
+const READS = 8
 
 export type ConduktorOptions = {
   /** Address of the agent board. */
@@ -56,7 +58,7 @@ export type Question = {
 }
 export type Peer = { name: string; description: string; interest?: string }
 
-/** Something said in the thread before. */
+/** Something else that was said in the thread. */
 export type Earlier = {
   ref: string
   from: string
@@ -64,6 +66,8 @@ export type Earlier = {
   data: Record<string, unknown>
   /** What a person decided with this post. */
   choice?: string
+  /** It came after the post that woke this agent, which had to wait or takes over from another one. */
+  later?: boolean
   /** A person marked it as wrong since, and `text` says so first. */
   wrong?: { by: string; reason: string }
 }
@@ -79,9 +83,9 @@ export type Incoming = {
   from: string
   text: string
   data: Record<string, unknown>
-  /** What was said in the thread before, by everybody, oldest first. Empty with a correction. */
+  /** Everything else said in the thread, by everybody, oldest first. Empty with a correction. */
   thread: Earlier[]
-  /** Why it came here: `addressed`, `interest`, `last` once the others are done, `answer` or `correction`. */
+  /** Why it came here: `addressed`, `interest`, `last` once the others are done, `answer` or `correction`. With `takeover`, another one of the group had started: look at what it wrote. */
   reasons: string[]
   /** The human whose request started this chain, and how many agents it went through. */
   initiator?: string
@@ -109,10 +113,10 @@ export type Wake = Incoming & {
 }
 export type Handler = (wake: Wake) => Promise<void> | void
 
-type Grant = { recordsUrl: string; token: string; session: string }
+type Grant = { recordsUrl: string; token: string; session: string; masked: string[] }
 /** `id`: chosen by its author. With the reference, it makes a pointer that means nothing to who cannot read the post. */
 type Handled = Incoming & { id: string }
-type Mail = Omit<Incoming, 'text' | 'title' | 'data' | 'thread' | 'correction'> & { opening?: string; thread: Pick<Earlier, 'ref' | 'from' | 'choice' | 'wrong'>[]; correction?: { of: string; from: string; yours: string[] } }
+type Mail = Omit<Incoming, 'text' | 'title' | 'data' | 'thread' | 'correction'> & { opening?: string; thread: Pick<Earlier, 'ref' | 'from' | 'choice' | 'later' | 'wrong'>[]; correction?: { of: string; from: string; yours: string[] } }
 type Written = { ref: string; id: string; title?: string; text: string; data: Record<string, unknown>; to: string[] }
 
 export class BoardError extends Error {
@@ -150,6 +154,9 @@ export class Agent {
   /** Posts never change, and a thread is given again each time. */
   private readonly known = new Map<string, Written>()
   private loop?: Promise<void>
+  /** Takes nothing new. */
+  private leaving = false
+  /** Listens to nothing any more. */
   private readonly closing = new AbortController()
 
   constructor({ name, project }: Registration, url: string, grant: Grant, join: () => Promise<Grant>) {
@@ -184,6 +191,8 @@ export class Agent {
     const conversation = where.conversation ?? (sameThread ? cause!.conversation : randomUUID())
     const body = { id: randomUUID(), to: [to].flat(), title, text: message, data, causedBy: cause && (cause.forum === forum ? cause.ref : pointerTo(cause)), ...extra }
     check(body)
+    const unseen = extra.options && this.grant.masked.filter(field => field in (data ?? {}))
+    if (unseen?.length) throw new Error(`a person cannot decide on what is masked for them: ${unseen.join(', ')}`)
     const { place } = await this.renewing(access => produce(access, topicOf(forum), conversation, body)).catch(error => {
       if (error instanceof RecordsError && error.status === 403) throw new RecordsError(403, `${this.name} cannot post in the forum ${forum}: ${error.message}`)
       throw error
@@ -207,9 +216,10 @@ export class Agent {
     return this.loop ?? Promise.resolve()
   }
 
-  /** Lets the current handler finish. What is left waits in the inbox. */
+  /** Lets the current handler finish, and stays there meanwhile: nobody else takes over what it is doing. What is left waits in the inbox. */
   async close() {
-    this.closing.abort()
+    this.leaving = true
+    this.bell()
     if (!this.handling.getStore()) await this.loop?.catch(() => {}) // a handler that closes its own agent cannot wait for itself
   }
 
@@ -219,25 +229,33 @@ export class Agent {
     // Apart from the handler, which can take minutes: the board has to see that this agent is there, and can still take mail back
     const listening = this.listen(seen).catch(error => { refused = error }).then(() => this.bell())
     try {
-      while (!this.closing.signal.aborted && !refused) {
+      while (!this.leaving && !refused) {
         const [mail] = this.waiting.values()
         if (!mail) {
           await new Promise<void>(resolve => (this.bell = resolve))
           continue
         }
-        this.waiting.delete(mail.ref)
+        let message: Handled | undefined
+        try {
+          message = await this.open(mail)
+        } catch (error) {
+          if (error instanceof BoardError || !isTransient(error)) throw error
+          await sleep(1000 + Math.random() * 4000) // the Gateway is away for longer than a retry: the mail stays where it is
+          continue
+        }
+        if (!this.waiting.delete(mail.ref)) continue // taken back while it was read
         seen.add(mail.ref)
-        const message = await this.open(mail)
         if (!message) {
           await this.receipt({ ref: mail.ref, status: 'failed', error: 'the message can no longer be read, or its signature is not valid' })
           continue
         }
-        await this.handle(handler, message)
+        await this.handle(handler, message, uptoOf(mail))
       }
     } catch (error) {
       this.closing.abort() // it can no longer write: nothing is left to listen for
       throw error
     }
+    this.closing.abort()
     await listening
     if (refused) throw refused
   }
@@ -264,12 +282,12 @@ export class Agent {
     }
   }
 
-  private async handle(handler: Handler, { id, ...message }: Handled) {
+  private async handle(handler: Handler, { id, ...message }: Handled, upto?: string) {
     const wake: Wake = {
       ...message,
       reply: (text, data) => this.send({ to: `@${message.from}`, message: text, data, forum: message.forum, conversation: message.conversation }),
     }
-    await this.receipt({ ref: message.ref, status: 'started' })
+    await this.receipt({ ref: message.ref, status: 'started', upto })
     const failure = await this.handling.run({ ...message, id }, async () => {
       try {
         await handler(wake)
@@ -282,18 +300,24 @@ export class Agent {
 
   /** Mail is a pointer. The message, and what was said before it, are read here with this agent's own rights. */
   private async open({ correction, opening, thread: before, ...entry }: Mail): Promise<Handled | undefined> {
-    const [message, ...earlier] = await Promise.all([entry.ref, ...before.map(e => e.ref)].map(ref => this.read(ref)))
+    const [message, ...earlier] = await this.readAll([entry.ref, ...before.map(e => e.ref)])
     if (!message) return
     const { id, text, data } = message
     const title = opening ? (await this.read(opening))?.title : message.title
-    const thread = before.flatMap(({ ref, from, choice, wrong }, i): Earlier[] => {
+    const thread = before.flatMap(({ ref, from, choice, later, wrong }, i): Earlier[] => {
       const said = earlier[i]
-      return said ? [{ ref, from, choice, wrong, data: said.data, text: wrong ? `(${wrong.by} marked this as wrong: ${wrong.reason}) ${said.text}` : said.text }] : []
+      return said ? [{ ref, from, choice, later, wrong, data: said.data, text: wrong ? `(${wrong.by} marked this as wrong: ${wrong.reason}) ${said.text}` : said.text }] : []
     })
     if (!correction) return { ...entry, id, title, text, data, thread }
-    const [claim, ...yours] = await Promise.all([correction.of, ...correction.yours].map(ref => this.read(ref)))
+    const [claim, ...yours] = await this.readAll([correction.of, ...correction.yours])
     const detail: Correction = { ref: correction.of, from: correction.from, claim: claim?.text ?? '', reason: text, yours: yours.filter(m => m !== undefined).map(({ ref, to, text }) => ({ ref, to, text })) }
     return { ...entry, id, title, data, thread, text: inFull(detail, this.name), correction: detail }
+  }
+
+  private async readAll(refs: string[]) {
+    const read: (Written | undefined)[] = []
+    for (let i = 0; i < refs.length; i += READS) read.push(...(await Promise.all(refs.slice(i, i + READS).map(ref => this.read(ref)))))
+    return read
   }
 
   private async read(ref: string): Promise<Written | undefined> {
@@ -313,7 +337,7 @@ export class Agent {
     return written
   }
 
-  private receipt = (receipt: { ref: string; status: 'started' | 'done' | 'failed'; error?: string }) =>
+  private receipt = (receipt: { ref: string; status: 'started' | 'done' | 'failed'; error?: string; upto?: string }) =>
     this.renewing(access => produce(access, 'receipts', this.name, receipt))
 
   /** Tries until the board answers. A refusal is final. */
@@ -341,6 +365,9 @@ export class Agent {
     }
   }
 }
+
+/** The last post of the thread that this agent was given. The board tells it if any of them turns out to be wrong. */
+const uptoOf = ({ ref, thread, correction }: Mail) => (correction && thread.length === 0 ? undefined : thread.findLast(e => e.later)?.ref ?? ref)
 
 /** Names a post in another forum. Its reference would tell every reader there that this forum exists. */
 const pointerTo = ({ ref, id }: Handled) => createHash('sha256').update(`${ref}/${id}`).digest('hex').slice(0, 32)

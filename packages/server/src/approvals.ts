@@ -3,12 +3,14 @@ import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto
 /** What a person decided, for the system that acts on it: it does not have to believe the agent. */
 export type Approval = {
   project: string
-  /** The only agent that may use it. */
+  /** The agent that asked, and the only one that may use it. */
   agent: string
   /** The post in which the person decided. Good for one use: the system that acts remembers it. */
   ref: string
   by: string
   choice: string
+  /** What the person added to their choice, such as a condition. Whoever acts must refuse a comment it does not understand. */
+  comment: string
   /** The question, as the person saw it. */
   question: string
   data: Record<string, unknown>

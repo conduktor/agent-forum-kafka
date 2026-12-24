@@ -56,6 +56,7 @@ export function snapshot({ name, policy, state, connected, undecided }: Project,
     })),
     agents: [...state.agents.values()].map(agent => ({
       ...agent,
+      writes: agent.writes?.filter(sees),
       connected: connected.has(agent.name),
       wakesLastHour: wakesInLastHour(state, agent.name, now, ref => mayKnow(ref, agent.name)),
       waiting: outcomes.get(agent.name) ?? 0,

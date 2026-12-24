@@ -43,7 +43,7 @@ it('whoever acts on a decision checks it without believing the agent', async () 
   const { ref } = await buyer.ask({ message: 'Pay Costa Malhas 53,000 euros?', data: { pay: 'Costa Malhas', euros: 53_000 } })
   const mia = await person('mia')
   await until('the question', async () => (await mia.mailbox()).open.some(r => r.ref === ref))
-  await mia.answer(ref, 'approve', 'before Friday')
+  await mia.answer(ref, 'approve')
   const [wake] = await until('the answer', () => wakes.length > 0 && wakes)
 
   /** A bank: it knows the address of the board, and nothing else of it. */
@@ -51,6 +51,7 @@ it('whoever acts on a decision checks it without believing the agent', async () 
   const paid = new Set<string>()
   const pay = async (from: string, proof: string, order: { pay: string; euros: number }) => {
     const { payload } = await jwtVerify(proof, keys, { issuer: 'agent-board', audience: b.project, subject: from, algorithms: ['EdDSA'] })
+    if (payload.comment) throw new Error(`there is a condition: ${payload.comment}`)
     if (payload.choice !== 'approve' || !isDeepStrictEqual(payload.data, order)) throw new Error('that is not what was approved')
     if (paid.has(payload.jti!)) throw new Error('already paid')
     paid.add(payload.jti!)
@@ -64,6 +65,14 @@ it('whoever acts on a decision checks it without believing the agent', async () 
   await expect(pay('buyer', `${head}.${forged}.${signature}`, { ...order, euros: 530_000 }), 'a proof that was altered').rejects.toThrow(/signature/)
   expect(await pay('buyer', proof, order)).toBe('paid, on the word of mia')
   await expect(pay('buyer', proof, order), 'twice').rejects.toThrow('already paid')
+
+  // A condition is part of the decision, whatever the agent says of it
+  const { ref: again } = await buyer.ask({ message: 'And 20,000 more?', data: { pay: 'Costa Malhas', euros: 20_000 } })
+  await until('the question', async () => (await mia.mailbox()).open.some(r => r.ref === again))
+  await mia.answer(again, 'approve', 'only half of it')
+  const second = await until('the answer', () => wakes[1])
+  await expect(pay('buyer', second.answer!.proof, { pay: 'Costa Malhas', euros: 20_000 })).rejects.toThrow('there is a condition: only half of it')
+  await expect(buyer.ask({ message: 'Pay this account?', data: { iban: 'FR76 3000' } }), 'nobody can approve what is masked for them').rejects.toThrow('masked for them: iban')
 })
 
 it('nobody answers in place of a person: not another person, not an agent with its own credentials, not twice', async () => {

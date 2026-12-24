@@ -1,5 +1,7 @@
+import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, expect, it } from 'vitest'
 import { deciderConfig } from '@agent-board/server/config'
 import { board, gatewayConfig, recording, until } from './harness.ts'
@@ -31,29 +33,32 @@ it('a thread wakes the agents it concerns, in whatever words it is written, and 
   expect(await threadOf(ring.conversation), 'the wrong kind of ring').toMatchObject({ status: 'nobody', on: ['person:sam'] })
 })
 
-it('agents of one group share the threads, and one goes on with what another left', async () => {
+it('agents of one group share the threads, and when one is killed in the middle another takes over with all that was said', async () => {
   const interest = 'what customers write to us: complaints, questions, returns', group = 'support'
-  const twins = await Promise.all(['support-1', 'support-2'].map(name => b.agent(name, { interest, group })))
-  const lee = await b.as('lee')
-  const got: string[][] = [[], []]
-  const finish = [() => {}, () => {}]
-  twins.forEach((twin, i) => {
-    const work = new Promise<void>(resolve => (finish[i] = resolve))
-    twin.start(async wake => { got[i]!.push(wake.title!); await work })
-  })
-  await until('both to be there', async () => (await b.snapshot()).agents.filter(a => a.group === group && a.connected).length === 2)
-  await lee.post('general', { title: 'My parcel never came', text: 'A customer from Lyon writes that she waits since the 3rd, and wants her money back.' })
-  await until('one of them', () => got.flat().length === 1)
-  await lee.post('general', { title: 'Wrong size again', text: 'A customer from Graz got an M instead of an L for the second time.' })
-  await until('the other one, that has less to do', () => got.every(titles => titles.length === 1))
+  const key = await b.enroll('lee')
+  const child = spawn(process.execPath, [fileURLToPath(new URL('./agent_process.ts', import.meta.url)), b.url, key, b.project, 'support-1', group, interest], { stdio: ['ignore', 'pipe', 'inherit'] })
+  try {
+    let printed = ''
+    child.stdout.on('data', chunk => (printed += chunk))
+    const lee = await b.as('lee')
+    await until('the first one', async () => (await b.snapshot()).agents.some(a => a.name === 'support-1' && a.connected))
+    await lee.post('general', { title: 'My parcel never came', text: 'A customer from Lyon writes that she waits since the 3rd, and wants her money back.' })
+    await until('it to be on it', () => printed.includes('My parcel never came'))
 
-  const gone = twins[0]!.close() // it goes away in the middle of its work
-  finish[1]!()
-  await until('the one that stays to take over', () => got[1]!.includes(got[0]![0]!), 30_000)
-  finish[0]!()
-  await gone
-  const { messages } = await b.snapshot()
-  expect(messages.find(m => m.title === got[0]![0])!.deliveries).toMatchObject([{ agent: 'support-2', from: 'support-1' }])
+    await expect(b.agent('support-3', { interest, group }, 'eve'), 'a group is of one person').rejects.toThrow('has agents that act for lee')
+    const wakes = recording(await b.agent('support-2', { interest, group }, 'lee'))
+    await until('the second one', async () => (await b.snapshot()).agents.some(a => a.name === 'support-2' && a.connected))
+    await lee.post('general', { title: 'Wrong size again', text: 'A customer from Graz got an M instead of an L for the second time.' })
+    await until('the one that has less to do', () => wakes.length === 1)
+    expect(wakes[0]!.title).toBe('Wrong size again')
+    expect(printed.trim().split('\n')).toEqual(['My parcel never came'])
+
+    child.kill('SIGKILL')
+    const taken = await until('the one that stays to take over', () => wakes[1], 30_000)
+    expect(taken).toMatchObject({ title: 'My parcel never came', reasons: ['interest', 'takeover'], thread: [{ from: 'support-1', text: 'I am on it', later: true }] })
+  } finally {
+    child.kill('SIGKILL')
+  }
 })
 
 it('one that waits for the others gets all they found, once they are done', async () => {

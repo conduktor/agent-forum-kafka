@@ -18,6 +18,7 @@ const WHY = {
   'no-such-request': () => 'Nobody had asked this person that.',
   'already-answered': () => 'The question had already been answered.',
   'no-such-message': () => 'There was no such post to mark as wrong.',
+  'hidden-from-person': () => 'It asked a person to decide on something that is masked for them.',
   'already-marked': () => 'It had already been marked as wrong.',
   correction: who => `${who} was stopped. It is told when it is let back in.`,
 }
@@ -26,7 +27,7 @@ export const why = (reason, who = '') => Object.hasOwn(WHY, reason) ? WHY[reason
 
 const REASONS = {
   addressed: 'the post names it', asked: 'the post asks this person', owner: 'the agent acts for them', answer: 'it asked the question', correction: 'it heard the wrong post, or something said because of it',
-  interest: 'the thread concerns it', last: 'the others were done',
+  interest: 'the thread concerns it', last: 'the others were done', takeover: 'it took over',
 }
 export const reasonOf = r => REASONS[r] ?? r
 

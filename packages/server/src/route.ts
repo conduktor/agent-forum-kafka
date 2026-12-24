@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { isPerson, nameOf, personOf } from './people.ts'
 import type { Policy } from './policy.ts'
-import { mayUse } from './policy.ts'
+import { hidden, mayUse } from './policy.ts'
 import type { Agent, Delivery, State } from './state.ts'
 import { deliveryKey, inboxOf, openDelivery, openRequests, outcomeOf, sentInLastMinute, threadKey, wakesInConversation, wakesInLastHour } from './state.ts'
 import { relianceOn } from './trace.ts'
@@ -29,7 +29,7 @@ export type Body = z.infer<typeof BodySchema>
 
 export type Incoming = { ref: string; forum: string; at: number; sender: string; conversation: string; value: unknown }
 
-export type SuppressReason = 'malformed' | 'duplicate' | 'unknown-sender' | 'sender-stopped' | 'rate-limit' | 'delegation-depth' | 'too-many-recipients' | 'no-such-request' | 'already-answered' | 'no-such-message' | 'already-marked'
+export type SuppressReason = 'malformed' | 'duplicate' | 'unknown-sender' | 'sender-stopped' | 'rate-limit' | 'delegation-depth' | 'too-many-recipients' | 'no-such-request' | 'already-answered' | 'no-such-message' | 'already-marked' | 'hidden-from-person'
 /** correction: told as soon as possible, which for a stopped agent is when it is let back in. */
 export type HoldReason = 'hourly-cap' | 'thread-cap' | 'mailbox-full' | 'correction'
 
@@ -64,11 +64,11 @@ export type Decision = {
   missed?: { correction: string; tell: string[] }
 }
 
-/** Which agents a new thread concerns. */
-export type Match = { type: 'match'; at: number; ref: string; scores: Record<string, number>; deliveries: Delivery[] }
+/** Which agents a new thread concerns. `tell`: it was marked as wrong meanwhile, so they get the correction. */
+export type Match = { type: 'match'; at: number; ref: string; scores: Record<string, number>; deliveries: Delivery[]; tell?: { correction: string; agents: string[] } }
 /** A post that had to wait goes to its agent. */
 export type Release = { type: 'release'; at: number; ref: string; agent: string; reasons: string[] }
-/** Its agent is gone: another one of the group goes on with it. */
+/** Its agent left before it was done: another one of the group takes over. */
 export type Handover = { type: 'handover'; at: number; ref: string; from: string; to: string }
 export type LogEntry = Decision | Match | Release | Handover
 
@@ -193,6 +193,8 @@ export function route(state: State, policy: Policy, incoming: Incoming, now: num
   if (sentInLastMinute(state, sender, incoming.at) >= policy.messaging.maxMessagesPerMinute) return { ...decision, suppressed: 'rate-limit' }
   if (decision.depth > policy.messaging.maxDelegationDepth) return { ...decision, suppressed: 'delegation-depth' }
 
+  // A person must not approve what they cannot see: these fields are masked for them too
+  if (body.options && hidden(policy, body.data).length > 0) return { ...decision, suppressed: 'hidden-from-person' }
   const { matched, unknown } = matchRecipients(state, policy, incoming, author.owner, body)
   if (matched.size > policy.messaging.maxRecipients) return { ...decision, unknown, suppressed: 'too-many-recipients' }
 
@@ -220,10 +222,11 @@ export function candidates(state: State, policy: Policy, { forum, sender, delive
     && (called.size === 0 || a.waitsForOthers) && !(group && a.group === group) && mayUse(policy, forum, a.owner))
 }
 
-/** Those that are there first, then those with the least to do. */
-const readiest = (state: State, isThere: (agent: string) => boolean, agents: Agent[]): Agent | undefined => {
-  const rank = ({ name }: Agent) => [Number(!isThere(name)), inboxOf(state, name).length] as const
-  return agents.toSorted((a, b) => { const [x, y] = [rank(a), rank(b)]; return x[0] - y[0] || x[1] - y[1] || a.name.localeCompare(b.name) })[0]
+/** Of a group: one that is there, that may still be started this hour, and with the least to do. Then the one that did the least lately. */
+const readiest = (state: State, policy: Policy, now: number, isThere: (agent: string) => boolean, agents: Agent[]): Agent | undefined => {
+  const rank = ({ name }: Agent) => { const lately = wakesInLastHour(state, name, now); return [Number(lately >= policy.wakeups.perHour), Number(!isThere(name)), inboxOf(state, name).length, lately] }
+  const ranked = agents.map(agent => ({ agent, by: rank(agent) }))
+  return ranked.sort((a, b) => a.by.map((n, i) => n - b.by[i]!).find(d => d !== 0) ?? a.agent.name.localeCompare(b.agent.name))[0]?.agent
 }
 
 /**
@@ -232,15 +235,17 @@ const readiest = (state: State, isThere: (agent: string) => boolean, agents: Age
  */
 export function match(state: State, policy: Policy, ref: string, scores: Record<string, number>, now: number, isThere: (agent: string) => boolean): Match {
   const post = state.decisions.get(ref)!
-  const concerned = candidates(state, policy, post).filter(a => (scores[a.name] ?? 0) >= CONCERNED)
+  const concerned = candidates(state, policy, post).filter(a => (scores[a.name] ?? 0) >= CONCERNED && !state.heard.get(a.name)?.has(ref)) // it can have been called in while the model was asked
   const deliveries = [...Map.groupBy(concerned, a => (a.group ? `group ${a.group}` : a.name)).values()].map((some): Delivery => {
-    const { name: agent, waitsForOthers } = readiest(state, isThere, some)!
+    const { name: agent, waitsForOthers } = readiest(state, policy, now, isThere, some)!
     const reasons = ['interest']
     if (waitsForOthers) return { agent, reasons, mode: 'last' }
     const held = holdReason(state, policy, agent, post, now)
     return held ? { agent, reasons, mode: 'held', held } : { agent, reasons, mode: 'wake' }
   })
-  return { type: 'match', at: now, ref, scores, deliveries }
+  const correction = state.corrections.get(ref)?.ref
+  const agents = deliveries.filter(d => d.mode === 'wake').map(d => d.agent)
+  return { type: 'match', at: now, ref, scores, deliveries, ...(correction && agents.length > 0 ? { tell: { correction, agents } } : {}) }
 }
 
 /** Held deliveries whose cap has room again, oldest first. The cap of a thread never reopens by itself: that is the loop guard. */
@@ -257,13 +262,14 @@ export function nextRelease(state: State, policy: Policy, now: number): Release 
 const SETTLED_MS = 2000
 
 /** Whether nobody but those that wait for the others has anything left to do about these posts, nor about what was written because of them, in any thread. */
-function isOver(state: State, refs: string[], now: number): boolean {
+function isOver(state: State, policy: Policy, refs: string[], now: number): boolean {
   const all = new Set(refs)
   for (const ref of all) for (const later of state.caused.get(ref) ?? []) all.add(later)
   return [...all].every(ref => {
     const post = state.decisions.get(ref)!
     return !state.unjudged.has(ref) && now - (post.receivedAt ?? post.at) > SETTLED_MS && post.deliveries.every(delivery => {
-      if (state.agents.get(delivery.agent)?.waitsForOthers) return true
+      const agent = state.agents.get(delivery.agent)
+      if (agent && (agent.waitsForOthers || agent.stopped || !mayUse(policy, post.forum, agent.owner))) return true
       const outcome = outcomeOf(state, ref, delivery)
       if (outcome === 'held') return delivery.held === 'thread-cap' // that one never goes
       if (['waiting', 'running', 'asked'].includes(outcome)) return false
@@ -287,20 +293,27 @@ export function nextLast(state: State, policy: Policy, now: number): Release | u
     })
     // Nobody did anything yet: there is nothing to check or to put together
     const worked = refs.some(r => state.decisions.get(r)!.deliveries.some(d => state.work.has(deliveryKey(d.agent, r))))
-    if (ready && worked && !state.corrections.has(ref) && isOver(state, refs, now)) return { type: 'release', at: now, ref, agent: ready, reasons: ['last'] }
+    if (ready && worked && !state.corrections.has(ref) && isOver(state, policy, refs, now)) return { type: 'release', at: now, ref, agent: ready, reasons: ['last'] }
   }
 }
 
-/** Mail of an agent that is gone, when another one of its group is there. What it had started is given again: its process ended in the middle. */
+/**
+ * A thread of an agent that left before it was done with it, when another one of its group is there. Only what came because
+ * it concerns them: who was called by name, asked something or has to correct itself is this one agent, and not its group.
+ * Never back to one that had it already: a post that crashes its agent would go round for ever.
+ */
 export function nextHandover(state: State, policy: Policy, now: number, isThere: (agent: string) => boolean, isGone: (agent: string) => boolean): Handover | undefined {
   for (const agent of state.agents.values()) {
     if (!agent.group || !(agent.stopped || isGone(agent.name))) continue
     const others = [...state.agents.values()].filter(a => a.group === agent.group && a !== agent && !a.stopped && isThere(a.name))
     if (others.length === 0) continue
-    for (const ref of inboxOf(state, agent.name)) {
-      const { forum, sender, deliveries } = state.decisions.get(ref)!
-      const to = readiest(state, isThere, others.filter(a => a.name !== sender && !deliveries.some(d => d.agent === a.name) && mayUse(policy, forum, a.owner)))
-      if (to) return { type: 'handover', at: now, ref, from: agent.name, to: to.name }
+    const held = [...state.held.values()].filter(h => h.agent === agent.name && h.held === 'hourly-cap').map(h => h.ref)
+    for (const ref of [...inboxOf(state, agent.name), ...held]) {
+      const { forum, deliveries } = state.decisions.get(ref)!
+      const mine = deliveries.find(d => d.agent === agent.name)
+      if (!mine?.reasons.includes('interest') || state.corrections.has(ref)) continue
+      const to = readiest(state, policy, now, isThere, others.filter(a => !mine.had?.includes(a.name) && !deliveries.some(d => d.agent === a.name) && mayUse(policy, forum, a.owner)))
+      if (to && wakesInLastHour(state, to.name, now) < policy.wakeups.perHour) return { type: 'handover', at: now, ref, from: agent.name, to: to.name }
     }
   }
 }

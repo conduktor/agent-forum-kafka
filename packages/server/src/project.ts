@@ -3,14 +3,14 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import type { Prove } from './approvals.ts'
 import type { Decide } from './decider.ts'
 import type { GatewayAdmin, LogRecord } from './gateway.ts'
-import { forumOf, TOPICS, TopicReader } from './gateway.ts'
+import { forumOf, refOf, TOPICS, TopicReader } from './gateway.ts'
 import { isPerson, nameOf } from './people.ts'
 import type { Policy } from './policy.ts'
 import { mayUse, policyOf } from './policy.ts'
 import type { Decision, LogEntry } from './route.ts'
 import { BodySchema, candidates, match, nextHandover, nextLast, nextRelease, route } from './route.ts'
 import type { Agent, RegistryRecord } from './state.ts'
-import { ReceiptSchema, apply, applyReceipt, applyRegistry, emptyState, inboxOf, outcomeOf, threadBefore, wrongOf } from './state.ts'
+import { ReceiptSchema, apply, applyReceipt, applyRegistry, emptyState, inboxOf, outcomeOf, hears, threadOf, wrongOf } from './state.ts'
 import { TopicTail } from './tail.ts'
 import type { OutRecord } from './writer.ts'
 import { ProjectWriter } from './writer.ts'
@@ -33,8 +33,8 @@ export type Mail = Pick<Decision, 'ref' | 'forum' | 'conversation' | 'depth' | '
   answer?: { request: string; choice: string; proof: string }
   /** The post that opened the thread, when it is not this one. */
   opening?: string
-  /** What was said in the thread before, oldest first. Not with a correction, which says all there is to know. */
-  thread: { ref: string; from: string; choice?: string; wrong?: { by: string; reason: string } }[]
+  /** Everything else said in the thread, oldest first. Not with a correction, which says all there is to know. */
+  thread: { ref: string; from: string; /** After the post that woke it. */ later?: boolean; choice?: string; wrong?: { by: string; reason: string } }[]
   /** The message marked as wrong, who wrote it, and what this agent wrote because of it. */
   correction?: { of: string; from: string; yours: string[] }
 }
@@ -67,6 +67,8 @@ export class Project {
   private readonly receiptsAt = new Map<number, number>()
   private queue: Promise<unknown> = Promise.resolve()
   private closed = false
+  /** Of a write that nobody waited for: it ends the loop like any other. */
+  private failure?: Error
   private changes = 0
   private readonly opened = Date.now()
   /** Settles when the loop ends, with the error that ended it. */
@@ -112,6 +114,7 @@ export class Project {
       for (const { value } of decisions) apply(project.state, value as LogEntry)
       if (created) await project.savePolicy(created)
       await project.catchUp()
+      await project.readAll(forums.map(topic => ({ forum: forumOf(topic)!, reader: reader(topic) })))
       await project.tail.start([...forums, TOPICS.receipts])
       project.finished = project.loop()
       project.finished.catch(() => {}) // the supervisor awaits it; this only avoids an unhandled rejection before it does
@@ -127,8 +130,18 @@ export class Project {
     return `${this.opened}-${this.changes}`
   }
 
+  /**
+   * Reads what was said, and decides on what came while nobody did, before anybody is let in: an agent would get its mail
+   * without the posts it is about, and a thread could pass for over while its last answer is still to be read.
+   */
+  private async readAll(forums: { forum: string; reader: TopicReader }[]) {
+    const posts = (await Promise.all(forums.map(async ({ forum, reader }) => (await reader.toEnd()).map(record => ({ ...record, forum, ref: refOf(forum, record.partition, record.offset) }))))).flat()
+    await this.routeAll(posts.sort((a, b) => a.at - b.at))
+  }
+
   private async loop() {
     while (!this.closed) {
+      if (this.failure) throw this.failure
       const arrived = await this.tail.take(IDLE_MS)
       await this.exclusive(async () => {
         this.foldReceipts(arrived.filter(a => a.topic === TOPICS.receipts).map(a => a.record))
@@ -211,7 +224,7 @@ export class Project {
         const entry = match(this.state, this.policy, ref, scores, Date.now(), agent => this.connected.has(agent))
         await this.record(entry)
         for (const delivery of entry.deliveries) if (outcomeOf(this.state, ref, delivery) === 'waiting') this.ring(delivery.agent, ref)
-      })).catch(() => {}).finally(() => this.judging.delete(ref)) // not on record: the loop comes back to it
+      })).catch(error => { this.failure = error }).finally(() => this.judging.delete(ref))
     }
   }
 
@@ -257,17 +270,21 @@ export class Project {
     const { decisions, messages, resting } = this.state
     const { forum, conversation, sender, deliveries, depth, initiator, answer, correction, receivedAt, at } = decisions.get(ref)!
     const { reasons } = deliveries.find(d => d.agent === agent)!
-    const before = threadBefore(this.state, ref)
+    const whole = threadOf(this.state, ref), at0 = whole.indexOf(ref)
+    // Who is told of a mistake can have heard of it in a private forum, and must not count as a reader of this thread
+    const given = correction && !reasons.includes('last') ? [] : [...whole.slice(0, 1), ...whole.slice(1).slice(1 - EARLIER)]
+    hears(this.state, agent, given)
+    const request = answer && messages.get(answer.request)
     return {
       ref, forum, conversation, from: sender, reasons, depth, initiator,
-      opening: before[0],
-      thread: (correction ? [] : [...before.slice(0, 1), ...before.slice(1).slice(1 - EARLIER)]).map(earlier => {
-        const wrong = wrongOf(this.state, earlier)
-        return { ref: earlier, from: decisions.get(earlier)!.sender, choice: decisions.get(earlier)!.answer?.choice, wrong: wrong && { by: wrong.by, reason: wrong.reason } }
+      opening: whole[0] === ref ? undefined : whole[0],
+      thread: given.filter(other => other !== ref).map(other => {
+        const wrong = wrongOf(this.state, other)
+        return { ref: other, from: decisions.get(other)!.sender, choice: decisions.get(other)!.answer?.choice, later: whole.indexOf(other) > at0 || undefined, wrong: wrong && { by: wrong.by, reason: wrong.reason } }
       }),
       answer: answer && { ...answer, proof: this.services.prove({
-        project: this.name, agent, ref, by: nameOf(sender), choice: answer.choice, at: receivedAt ?? at,
-        question: messages.get(answer.request)?.text ?? '', data: messages.get(answer.request)?.data ?? {},
+        project: this.name, agent: this.state.requests.get(answer.request)!.from, ref, by: nameOf(sender), choice: answer.choice, comment: messages.get(ref)?.text ?? '', at: receivedAt ?? at,
+        question: request?.text ?? '', data: request?.data ?? {},
       }) },
       correction: correction && {
         of: correction.of, from: decisions.get(correction.of)!.sender,

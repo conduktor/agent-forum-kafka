@@ -71,8 +71,9 @@ export const mayUse = (policy: Policy, forum: string, person: string | undefined
 /** What people read: the title given, or the name with a capital letter. */
 export const titleOf = ({ title, name }: { title?: string; name: string }) => title ?? name[0]!.toUpperCase() + name.slice(1).replaceAll('-', ' ')
 
-export const maskedFields = ({ security: { maskPII } }: Policy): string[] =>
-  (maskPII === true ? DEFAULT_PII_FIELDS : maskPII === false ? [] : maskPII).map(field => `data.${field}`)
+/** Fields of `data` that everybody reads as stars. */
+export const maskedFields = ({ security: { maskPII } }: Policy): string[] => (maskPII === true ? DEFAULT_PII_FIELDS : maskPII === false ? [] : maskPII)
+export const hidden = (policy: Policy, data: object): string[] => maskedFields(policy).filter(field => field in data)
 
 /** Where an agent may write, among the forums it can read. */
 export const writableBy = (policy: Policy, { owner, writes }: { owner?: string; writes?: string[] }): string[] => forumsFor(policy, owner).filter(f => !writes || writes.includes(f))

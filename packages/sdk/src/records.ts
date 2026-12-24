@@ -13,7 +13,7 @@ export class RecordsError extends Error {
 }
 
 const RETRIES = 6
-const isTransient = (error: unknown) => !(error instanceof RecordsError) || error.status === 429 || error.status >= 500
+export const isTransient = (error: unknown) => !(error instanceof RecordsError) || error.status === 429 || error.status >= 500
 
 /** Retries what can succeed later: a network error, a busy Gateway, an unconfirmed write. */
 async function patiently<T>(work: () => Promise<T>): Promise<T> {

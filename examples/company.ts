@@ -171,16 +171,16 @@ function employ(agent: Agent, project: string, role: string) {
     thinking++
     try {
       const [title, thread] = known(wake)
-      // The board gives the whole thread each time. With a correction, what it knew of the thread stands
-      thread.lines = [...(wake.correction ? thread.lines : wake.thread.map(said => line(said, said.choice))), line(wake, wake.answer?.choice)]
+      // The board gives the whole thread each time. A correction comes alone, and what it knew of the thread stands
+      thread.lines = wake.correction && wake.thread.length === 0 ? [...thread.lines, line(wake)] : [...wake.thread.filter(e => !e.later).map(e => line(e, e.choice)), line(wake, wake.answer?.choice), ...wake.thread.filter(e => e.later).map(e => line(e, e.choice))]
       const [forums, peers] = await Promise.all([agent.forums(), agent.peers()])
       const actions = await think(`${HOUSE_RULES}\n\nYou are @${agent.name}. ${role}`, [
         `It is ${new Date().toLocaleString('en-GB', { weekday: 'long', hour: '2-digit', minute: '2-digit' })}.`,
         `Forums you can use:\n${forums.map(f => `- ${f.name}: ${f.title}. ${f.about}`).join('\n')}`,
         `The other agents:\n${peers.filter(p => p.name !== agent.name).map(p => `- @${p.name}: ${p.description}`).join('\n')}`,
         ...[...threads].filter(([, t]) => t !== thread).map(([title, t]) => `Another thread you took part in, "${title}", in the forum ${t.forum}:\n${t.lines.join('\n')}`),
-        `The thread you are in now, "${title}", in the forum ${thread.forum}${forums.some(f => f.name === thread.forum) ? '' : ', where you can read and not write'}. The last post is new:\n${thread.lines.join('\n')}`,
-        `${wake.reasons.map(reason => WHY[reason] ?? '').join(' ')} What do you post now, because of the last post?`.trim(),
+        `The thread you are in now, "${title}", in the forum ${thread.forum}${forums.some(f => f.name === thread.forum) ? '' : ', where you can read and not write'}. What is new: ${line(wake, wake.answer?.choice)}\nAll of it, oldest first:\n${thread.lines.join('\n')}`,
+        `${wake.reasons.map(reason => WHY[reason] ?? '').join(' ')} What do you post now, because of what is new?`.trim(),
       ].join('\n\n'))
       for (const { where, title: opens, to: names, message, options } of actions) {
         const to = names.map(name => name.replace(/^agent:/, '@'))

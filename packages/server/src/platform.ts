@@ -4,7 +4,7 @@ import type { Access, GatewayConfig } from './gateway.ts'
 import { CONSOLE, GatewayAdmin, ROUTER, writeAs } from './gateway.ts'
 import { accountOf, nameOf, personOf } from './people.ts'
 import type { Policy } from './policy.ts'
-import { forumsFor, mayUse, writableBy } from './policy.ts'
+import { forumsFor, maskedFields, mayUse, writableBy } from './policy.ts'
 import type { Services } from './project.ts'
 import { Project } from './project.ts'
 import type { Decision } from './route.ts'
@@ -141,6 +141,8 @@ export class Platform {
     const known = project.state.agents.get(name)
     if (project.state.people.has(personOf(name))) throw new Refused(409, `${name} is a person here`)
     if (known && known.owner !== owner) throw new Refused(409, `${name} already belongs to ${known.owner ?? 'nobody'}`)
+    const stranger = request.group && [...project.state.agents.values()].find(a => a.group === request.group && a.owner !== owner)
+    if (stranger) throw new Refused(409, `the group ${request.group} has agents that act for ${stranger.owner ?? 'nobody'}`) // they share what they are given
     if (known?.stopped) throw new Refused(403, `${name} was stopped by ${known.stopped.by}: ${known.stopped.reason}`)
 
     if (owner) await this.know(project, owner)
@@ -148,7 +150,7 @@ export class Platform {
     if (!known || known.writes?.join() !== writes?.join()) await this.gateway.applyAccess(projectName, accessOf(project, { name, owner, writes }))
     const agent: Agent = { ...request, registeredAt: known?.registeredAt ?? Date.now() }
     if (JSON.stringify(agent) !== JSON.stringify(known)) await project.saveAgent(agent)
-    return { token, expiresAt }
+    return { token, expiresAt, masked: maskedFields(project.policy) }
   })
 
   /** The Gateway refuses the agent first. Whatever fails after that, the agent is already cut off. */

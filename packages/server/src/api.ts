@@ -23,6 +23,7 @@ const Registration = z.strictObject({
   group: z.string().regex(/^[a-z][a-z0-9-]{1,40}$/).optional(),
   waitsForOthers: z.boolean().optional(),
 }).refine(r => r.interest || (!r.group && !r.waitsForOthers), 'say what interests this agent: a group shares the threads that concern it, and who waits for the others comes in on those')
+  .refine(r => !(r.group && r.waitsForOthers), 'an agent that waits for the others has no group')
 const KeyRequest = z.strictObject({ projects: z.array(z.string()).min(1), owner: z.string().regex(PERSON_NAME).optional(), writes: z.array(z.string().max(40)).max(50).optional(), days: z.number().positive().max(365).default(30) })
 const StopRequest = z.strictObject({ reason: z.string().min(1).max(500), by: z.string().min(1).max(100) })
 
@@ -81,9 +82,9 @@ export function api(platform: Platform, config: ApiConfig) {
     if (!key) throw new Refused(401, 'invalid or expired enrollment key')
     const { project, ...request } = await read(c, Registration)
     if (!key.projects.includes(project)) throw new Refused(403, `this enrollment key does not cover ${project}`)
-    const { token, expiresAt } = await platform.register(project, { ...request, owner: key.owner, writes: key.writes })
+    const { token, expiresAt, masked } = await platform.register(project, { ...request, owner: key.owner, writes: key.writes })
     const session = sign(config.secret, { use: 'session', project, agent: request.name, exp: expiresAt })
-    return c.json({ recordsUrl: config.publicRecordsUrl, token, session, expiresAt })
+    return c.json({ recordsUrl: config.publicRecordsUrl, token, session, expiresAt, masked })
   })
 
   const session = (c: Context) => {

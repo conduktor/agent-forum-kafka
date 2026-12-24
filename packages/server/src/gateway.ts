@@ -107,7 +107,7 @@ export class GatewayAdmin {
     await interceptor('shape', 'DynamicHeaderInjectionPlugin', {
       topic: ANY_FORUM, target: 'PRODUCE', overrideIfExists: true, failOnError: true, headers: { 'x-message-id': '{{record.value.id}}' },
     })
-    const fields = maskedFields(policy)
+    const fields = maskedFields(policy).map(field => `data.${field}`)
     if (fields.length > 0)
       await interceptor('mask', 'FieldLevelDataMaskingPlugin', {
         topic: ANY_FORUM, errorPolicy: 'fail_fetch', policies: [{ name: 'pii', rule: { type: 'MASK_ALL' }, fields }],
