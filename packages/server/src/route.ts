@@ -24,12 +24,14 @@ export const BodySchema = z.object({
   /** From a person only: the message they mark as wrong, and others that rest on it without a recorded link. `text` is what is true. */
   corrects: z.string().max(80).optional(),
   also: z.array(z.string().max(80)).max(200).default([]),
+  /** From a person only: nothing more to do in this thread. The next post opens it again. */
+  done: z.literal(true).optional(),
 })
 export type Body = z.infer<typeof BodySchema>
 
 export type Incoming = { ref: string; forum: string; at: number; sender: string; conversation: string; value: unknown }
 
-export type SuppressReason = 'malformed' | 'duplicate' | 'unknown-sender' | 'sender-stopped' | 'rate-limit' | 'delegation-depth' | 'too-many-recipients' | 'no-such-request' | 'already-answered' | 'no-such-message' | 'already-marked' | 'hidden-from-person'
+export type SuppressReason = 'malformed' | 'duplicate' | 'unknown-sender' | 'sender-stopped' | 'rate-limit' | 'delegation-depth' | 'too-many-recipients' | 'no-such-request' | 'already-answered' | 'no-such-message' | 'already-marked' | 'hidden-from-person' | 'not-yours'
 /** correction: told as soon as possible, which for a stopped agent is when it is let back in. */
 export type HoldReason = 'hourly-cap' | 'thread-cap' | 'mailbox-full' | 'correction'
 
@@ -58,6 +60,8 @@ export type Decision = {
   /** A request to a person, or their answer to one. */
   options?: string[]
   answer?: { request: string; choice: string }
+  /** A person closed the thread with it. */
+  done?: true
   /** From a person: the message they mark as wrong, and those written because of it. */
   correction?: { of: string; rests: string[] }
   /** The author goes on from something wrong, and has not read this correction yet. Those who hear it have to be told as well. */
@@ -140,6 +144,8 @@ function routeCorrection(state: State, policy: Policy, decision: Decision, of: s
   const wrong = state.decisions.get(of)
   // What a person answered is a decision, not a claim
   if (!wrong || wrong.suppressed || wrong.answer || wrong.forum !== decision.forum) return { ...decision, suppressed: 'no-such-message' }
+  // Taking a correction back is for whoever made it: nobody undoes what somebody else said without them
+  if (wrong.correction && wrong.sender !== decision.sender) return { ...decision, suppressed: 'not-yours' }
   if (state.corrections.has(of)) return { ...decision, suppressed: 'already-marked' }
   const { rests, agents } = relianceOn(state, of, also.map(reference => named(state, reference)))
   const reasons = ['correction']
@@ -180,12 +186,14 @@ export function route(state: State, policy: Policy, incoming: Incoming, now: num
   // A person who steps in starts a new chain in their own name, tied to what they reply to
   const cause = person ? (body.causedBy && state.decisions.has(body.causedBy) ? { ref: body.causedBy, source: 'declared' as const } : undefined) : causeOf(state, sender, body.causedBy)
   const parent = cause && state.decisions.get(cause.ref)
+  // The platform calls it in once the work is over. What it says is not one more step of that work
+  const comesLast = parent?.deliveries.some(d => d.agent === sender && d.reasons.includes('last'))
   const decision: Decision = {
     ...signed,
     cause,
     root: parent?.root ?? ref,
     initiator: person ? author.owner : (parent?.initiator ?? author.owner),
-    depth: parent && !person ? parent.depth + 1 : 0,
+    depth: parent && !person && !comesLast ? parent.depth + 1 : 0,
   }
 
   if (state.seen.has(`${sender}/${body.id}`)) return { ...decision, suppressed: 'duplicate' }
@@ -207,16 +215,18 @@ export function route(state: State, policy: Policy, incoming: Incoming, now: num
   })
   const correction = person ? undefined : missedCorrection(state, sender, cause?.ref)
   const tell = correction ? deliveries.filter(d => d.mode !== 'dropped' && toBeTold(state, policy, d.agent, correction)).map(d => d.agent) : []
-  const opens = !state.threads.has(threadKey(forum, conversation))
-  return { ...decision, deliveries, unknown, ...(opens && candidates(state, policy, { forum, sender, deliveries }).length > 0 ? { judging: true } : {}), ...(correction ? { missed: { correction, tell } } : {}), ...(deliveries.some(d => isPerson(d.agent)) && body.options ? { options: body.options } : {}) }
+  const opens = !state.opened.has(threadKey(forum, conversation))
+  return { ...decision, deliveries, unknown, ...(person && body.done && !opens ? { done: true } : {}), ...(opens && candidates(state, policy, { forum, sender, deliveries }).length > 0 ? { judging: true } : {}), ...(correction ? { missed: { correction, tell } } : {}), ...(deliveries.some(d => isPerson(d.agent)) && body.options ? { options: body.options } : {}) }
 }
 
 /**
  * The agents that a new thread could concern: those that say what interests them, and may read it. Not the group of its
- * author. When its author called somebody by name, only those that wait for the others.
+ * author. When its author called somebody by name, only those that wait for the others. What such an agent opens itself is
+ * a conclusion about work that is over: it wakes nobody but those it names, or the work would start again.
  */
 export function candidates(state: State, policy: Policy, { forum, sender, deliveries }: Pick<Decision, 'forum' | 'sender' | 'deliveries'>): Agent[] {
-  const group = state.agents.get(sender)?.group
+  const author = state.agents.get(sender), group = author?.group
+  if (author?.waitsForOthers) return []
   const called = new Set(deliveries.map(d => d.agent))
   return [...state.agents.values()].filter(a => a.interest && !a.stopped && a.name !== sender && !called.has(a.name)
     && (called.size === 0 || a.waitsForOthers) && !(group && a.group === group) && mayUse(policy, forum, a.owner))
@@ -282,8 +292,8 @@ function isOver(state: State, policy: Policy, refs: string[], now: number): bool
 export function nextLast(state: State, policy: Policy, now: number): Release | undefined {
   for (const [thread, agents] of state.lasts) {
     const refs = state.threads.get(thread)!
-    // What such agents write is no news to each other: they would answer one another for ever
-    const ref = refs.findLast(r => !state.agents.get(state.decisions.get(r)!.sender)?.waitsForOthers)
+    // What such agents write is no news to each other: they would answer one another for ever. Nor is it that a person closed the thread
+    const ref = refs.findLast(r => { const { sender, done } = state.decisions.get(r)!; return !done && !state.agents.get(sender)?.waitsForOthers })
     const pending = ref ? [...agents].filter(agent => !state.delivered.get(agent)?.has(ref)) : []
     if (!ref || pending.length === 0) continue
     const post = state.decisions.get(ref)!

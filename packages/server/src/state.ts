@@ -15,6 +15,8 @@ export type State = {
   decisions: Map<string, Decision>
   /** The posts of each thread, oldest first, by forum/conversation. */
   threads: Map<string, string[]>
+  /** Threads that somebody wrote in, even if it reached nobody. */
+  opened: Set<string>
   /** What was written because of a post. */
   caused: Map<string, string[]>
   /** Threads that were opened, and not yet compared with what interests each agent. */
@@ -83,7 +85,7 @@ const HOUR = 3_600_000
 export const MAX_ATTEMPTS = 3
 
 export const emptyState = (): State => ({
-  agents: new Map(), people: new Map(), requests: new Map(), messages: new Map(), decisions: new Map(), threads: new Map(), caused: new Map(), unjudged: new Set(), lasts: new Map(),
+  agents: new Map(), people: new Map(), requests: new Map(), messages: new Map(), decisions: new Map(), threads: new Map(), opened: new Set(), caused: new Map(), unjudged: new Set(), lasts: new Map(),
   pointers: new Map(), seen: new Set(), delivered: new Map(), heard: new Map(),
   wakes: new Map(), held: new Map(), marks: [], corrections: new Map(), resting: new Map(), sentAt: new Map(), work: new Map(), running: new Map(),
 })
@@ -125,6 +127,7 @@ function applyDecision(state: State, decision: Decision) {
   const { ref, sender, forum, conversation, receivedAt = decision.at } = decision
   state.decisions.set(ref, decision)
   if (decision.id) state.pointers.set(pointerTo(ref, decision.id), ref)
+  state.opened.add(threadKey(forum, conversation))
   if (!decision.suppressed) push(state.threads, threadKey(forum, conversation), ref)
   if (decision.cause) push(state.caused, decision.cause.ref, ref)
   if (decision.judging) state.unjudged.add(ref)

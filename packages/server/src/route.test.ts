@@ -258,6 +258,37 @@ describe('what interests an agent', () => {
       w.reads('audit', correction)
       expect([...w.state.heard.get('audit')!].sort()).toEqual([ref, claim, correction])
     })
+    it('its word is not cut off after a long exchange, and closing the thread does not call it again', () => {
+      const w = world({ messaging: { maxDelegationDepth: 0 } }).person('sam').agent('mute').agent('audit', auditor)
+      const { ref } = w.say('person:sam', { to: ['@mute'] })
+      w.scores(ref, { audit: 1 })
+      w.receipt('mute', ref, 'started')
+      const cut = w.say('mute', { to: ['person:sam'], causedBy: ref })
+      expect(cut.suppressed).toBe('delegation-depth')
+      w.receipt('mute', ref, 'done')
+      w.now += 10_000
+      w.last()
+      w.receipt('audit', ref, 'started')
+      const word = w.say('audit', { text: 'Checked', causedBy: ref }, 'c2')
+      expect([word.depth, word.suppressed]).toEqual([0, undefined])
+      w.receipt('audit', ref, 'done')
+      w.say('person:sam', { text: 'Nothing more to do', done: true })
+      w.now += 10_000
+      expect(w.last()).toBeUndefined()
+    })
+    it('a thread that begins with a post nobody got is closed like any other', () => {
+      const w = world({ messaging: { maxMessagesPerMinute: 1 } }).person('sam').agent('mute')
+      w.say('mute', {}, 'c0')
+      expect(w.say('mute', { text: 'too many' }, 'c1').suppressed).toBe('rate-limit')
+      expect(w.say('person:sam', { text: 'Fine', done: true }, 'c1').done).toBe(true)
+    })
+    it('what it opens is a conclusion, and starts nobody but those it names', () => {
+      const w = w0().agent('audit', auditor)
+      expect(w.say('audit', { text: 'Checked: a rash from the jacket' }, 'c2')).toMatchObject({ deliveries: [] })
+      expect(w.state.unjudged.size).toBe(0)
+      expect(threadsOf(w.state, () => true)[0]!.status).toBe('noted')
+      expect(modes(w.say('audit', { to: ['@safety'], text: 'This one was not allowed' }, 'c3'))).toEqual({ safety: 'wake' })
+    })
     it('says so when it comes in on the first post', () => {
       const w = w0().agent('audit', auditor)
       const { ref } = w.say('person:sam', { to: ['@mute'] })
@@ -561,6 +592,22 @@ describe('marking something as wrong', () => {
     expect(restsOn(w.state, passedOn)).toBeUndefined()
     expect(mark(w, claim).suppressed).toBeUndefined()
   })
+  it('is taken back by whoever made it, and by nobody else', () => {
+    const { w, claim } = w0()
+    const first = mark(w, claim).ref
+    expect(w.person('omar').say('person:omar', { corrects: first, text: 'I heard otherwise' }).suppressed).toBe('not-yours')
+    expect(wrongOf(w.state, claim)?.ref).toBe(first)
+    expect(mark(w, first).suppressed).toBeUndefined()
+  })
+  it('also covers what somebody wrote because of it and that reached nobody', () => {
+    const w = world({ messaging: { maxDelegationDepth: 0 } }).person('dana').agent('a').agent('b')
+    const claim = w.say('a', { to: ['@b'], text: 'the table is empty' }).ref
+    w.receipt('b', claim, 'started')
+    const cut = w.say('b', { to: ['@a'], causedBy: claim })
+    expect(cut.suppressed).toBe('delegation-depth')
+    mark(w, claim)
+    expect(restsOn(w.state, cut.ref)).toBe(claim)
+  })
   it('leaves what rests on another mistake as well', () => {
     const { w, claim, passedOn } = w0()
     const third = w.say('c', { to: ['@d'], causedBy: passedOn }).ref
@@ -669,6 +716,13 @@ it('finds a claim by its words, or a figure however it is written', () => {
   expect(traceIdea(w.state, 'ows')).toEqual([])
 })
 
+it('finds a phrase in the title of a thread as well: whoever opened it wrote it first', () => {
+  const w = world().agent('a').agent('b')
+  w.say('a', { to: ['@b'], title: 'A refund of 32 euros', text: 'Can we give it back?' })
+  w.say('b', { to: ['@a'], text: 'The refund is paid.' })
+  expect(traceIdea(w.state, 'refund')).toMatchObject([{ agent: 'a', next: [{ agent: 'b', said: { ref: 'general:0-1' } }] }])
+})
+
 it('points at later messages that repeat a figure from memory, in another request', () => {
   const w = world().agent('a').agent('b')
   w.say('b', { text: 'Before it: 41,000 rows' }, 'c0')
@@ -728,6 +782,35 @@ describe('where a piece of work stands', () => {
     w.receipt('desk', answer.ref, 'started'); w.receipt('desk', answer.ref, 'done')
     expect(at(w).find(t => t.id === 'c1')).toMatchObject({ status: 'answered' })
   })
+  it('waits for a person who was called, question mark or not, and is answered by whoever answers', () => {
+    const w = w0().person('omar')
+    const ask = w.say('person:dana', { to: ['@omar'], text: 'Please book the room upstairs.' }, 'c1').ref
+    expect(at(w)).toMatchObject([{ status: 'reply', on: ['person:omar'] }])
+    w.say('person:omar', { to: ['@dana'], text: 'Booked.', causedBy: ask }, 'c1')
+    expect(at(w), 'an answer asks for nothing').toMatchObject([{ status: 'answered' }])
+    w.say('person:dana', { text: 'Does anybody play the piano?' }, 'c2')
+    w.say('person:omar', { text: 'I do' }, 'c2')
+    expect(at(w)[0], 'nor does it have to name who asked').toMatchObject({ id: 'c2', status: 'answered' })
+    w.say('keeper', { to: ['person:dana'], text: 'All done.' }, 'c3')
+    expect(at(w)[0], 'an agent that reports asks for nothing').toMatchObject({ id: 'c3', status: 'noted' })
+  })
+  it('is stuck when the agent that had it was stopped before it was done', () => {
+    const w = w0()
+    w.receipt('keeper', w.say('person:dana', { to: ['@keeper'] }, 'c1').ref, 'started')
+    w.agent('keeper', { owner: 'dana', stopped: { by: 'x', at: 0, reason: 'y' } })
+    expect(at(w)).toMatchObject([{ status: 'stuck', on: ['keeper'], why: 'stopped-meanwhile' }])
+  })
+  it('is closed when a person says that nothing is left to do, until the next post', () => {
+    const w = w0()
+    const { ref } = w.say('person:dana', { to: ['@keeper'], text: 'Just so you know' }, 'c1')
+    w.receipt('keeper', ref, 'started'); w.receipt('keeper', ref, 'done')
+    expect(at(w)).toMatchObject([{ status: 'silent' }])
+    expect(w.say('desk', { text: 'Done', done: true }, 'c1').done, 'only a person can').toBeUndefined()
+    w.say('person:dana', { text: 'Nothing more to do', done: true }, 'c1')
+    expect(at(w)).toMatchObject([{ status: 'closed', on: ['person:dana'] }])
+    w.say('person:dana', { to: ['@keeper'], text: 'One more thing' }, 'c1')
+    expect(at(w)).toMatchObject([{ status: 'moving' }])
+  })
   it('waits with the other thread it went on in, and says for whom', () => {
     const w = w0().agent('money')
     const { ref } = w.say('person:dana', { to: ['@keeper'], text: 'A boat trip?' }, 'c1')
@@ -741,7 +824,7 @@ describe('where a piece of work stands', () => {
     w.receipt('money', further, 'started')
     const answer = w.say('money', { to: ['@keeper'], text: 'Yes', causedBy: further }, 'c2').ref
     w.receipt('money', further, 'done'); w.receipt('keeper', answer, 'started'); w.receipt('keeper', answer, 'done')
-    expect(trip()).toMatchObject({ status: 'answered' })
+    expect(trip()).toMatchObject({ status: 'answered', away: undefined })
   })
   it('is not answered while it ends on a question, whoever was asked', () => {
     const w = w0()
@@ -784,6 +867,8 @@ describe('where a piece of work stands', () => {
     w.receipt('keeper', failed.ref, 'started')
     w.receipt('keeper', failed.ref, 'failed')
     expect(at(w)).toMatchObject([{ id: 'c1', status: 'stuck', on: ['keeper'] }])
+    w.say('person:dana', { text: 'I looked into it' }, 'c1')
+    expect(at(w), 'a person took part since').toMatchObject([{ id: 'c1', status: 'silent' }])
     const lost = w.say('desk', { to: ['@nobody'] }, 'c2')
     expect(at(w)[0]).toMatchObject({ id: 'c2', status: 'stuck', why: 'unknown-recipient' })
     expect(lost.deliveries).toEqual([])

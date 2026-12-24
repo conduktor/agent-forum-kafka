@@ -59,7 +59,7 @@ export function traceIdea(state: State, phrase: string, { sees, got } = EVERYTHI
   if (!needle.trim()) return []
   const carriers = new Map<string, Carrier>()
   const origins: Carrier[] = []
-  const texts = [...state.messages.values()].filter(m => sees(m.forum)).map(m => ({ m, text: normalise(m.text) })).sort((a, b) => a.m.at - b.m.at)
+  const texts = [...state.messages.values()].filter(m => sees(m.forum)).map(m => ({ m, text: normalise(m.title ? `${m.title}. ${m.text}` : m.text) })).sort((a, b) => a.m.at - b.m.at)
   // From the start of a word: "Ines" is not in "deadlines", and "bankrupt" is in "bankruptcy". A figure has to be the whole figure.
   const has = (part: string) => {
     const pattern = new RegExp(`(?<![\\p{L}\\p{N}])${part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}${/\d$/.test(part) ? '(?!\\d)' : ''}`, 'u')
@@ -121,9 +121,10 @@ export function consequencesOf(state: State, ref: string, { sees } = EVERYTHING)
 export function relianceOn(state: State, ref: string, also: string[] = [], { sees, got } = EVERYTHING): { rests: string[]; agents: string[] } {
   const caused = Map.groupBy(state.decisions.values(), d => d.cause?.ref)
   const follow = (at: string): string[] => [at, ...(caused.get(at) ?? []).flatMap(d => follow(d.ref))]
-  const heard = [...new Set([ref, ...also].flatMap(follow))].map(r => state.decisions.get(r)).filter(d => d !== undefined && !d.suppressed && sees(d.forum))
+  const written = [...new Set([ref, ...also].flatMap(follow))].map(r => state.decisions.get(r)).filter(d => d !== undefined && d.suppressed !== 'duplicate' && sees(d.forum))
+  const heard = written.filter(d => !d!.suppressed) // what was not delivered rests on it all the same, and nobody heard it
   const everyone = heard.flatMap(d => [d!.sender, ...audienceOf(state, d!).filter(agent => got(d!.ref, agent))])
-  return { rests: heard.map(d => d!.ref).filter(r => r !== ref), agents: [...new Set(everyone)].filter(a => state.agents.has(a)) }
+  return { rests: written.map(d => d!.ref).filter(r => r !== ref), agents: [...new Set(everyone)].filter(a => state.agents.has(a)) }
 }
 
 const figures = (text: string) => new Set(text.match(/\d[\d.,:]*\d/g)?.filter(f => f.length > 2) ?? [])

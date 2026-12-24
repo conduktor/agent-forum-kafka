@@ -25,7 +25,7 @@ const Registration = z.strictObject({
 }).refine(r => r.interest || (!r.group && !r.waitsForOthers), 'say what interests this agent: a group shares the threads that concern it, and who waits for the others comes in on those')
   .refine(r => !(r.group && r.waitsForOthers), 'an agent that waits for the others has no group')
 const KeyRequest = z.strictObject({ projects: z.array(z.string()).min(1), owner: z.string().regex(PERSON_NAME).optional(), writes: z.array(z.string().max(40)).max(50).optional(), days: z.number().positive().max(365).default(30) })
-const StopRequest = z.strictObject({ reason: z.string().min(1).max(500), by: z.string().min(1).max(100) })
+const StopRequest = z.strictObject({ reason: z.string().min(1).max(500), by: z.string().regex(/^(?!person:)/, 'a person stops an agent on their own board').min(1).max(100) })
 
 const AnswerRequest = z.strictObject({ choice: z.string().max(60), comment: z.string().max(5000).default('') })
 
@@ -33,7 +33,7 @@ const AnswerRequest = z.strictObject({ choice: z.string().max(60), comment: z.st
 const WrongRequest = z.strictObject({ reason: z.string().trim().min(1).max(5000), also: z.array(z.string().max(80)).max(200).default([]) })
 const PostRequest = z.strictObject({
   title: z.string().trim().min(1).max(200).optional(), text: z.string().trim().min(1).max(20_000),
-  to: z.array(z.string().max(100)).max(50).default([]), data: z.record(z.string(), z.unknown()).default({}), inReplyTo: z.string().max(80).optional(),
+  to: z.array(z.string().max(100)).max(50).default([]), data: z.record(z.string(), z.unknown()).default({}), inReplyTo: z.string().max(80).optional(), done: z.literal(true).optional(),
 })
 
 const MAILBOX_DAYS = 30
@@ -221,6 +221,22 @@ export function api(platform: Platform, config: ApiConfig) {
     })
     return routes
   }
+  /** The person an agent acts for can stop it: what it writes is in their name. */
+  const theirs = (c: Context) => {
+    const { person, projects } = mailbox(c), project = among(projects(), c.req.param('project')!), name = c.req.param('agent')!
+    if (project.state.agents.get(name)?.owner !== nameOf(person)) throw new Refused(403, `${name} does not act for ${nameOf(person)}`)
+    return { person, project: project.name, name }
+  }
+  app.post('/v1/me/projects/:project/agents/:agent/stop', async c => {
+    const { person, project, name } = theirs(c)
+    await platform.stop(project, name, person, (await read(c, z.strictObject({ reason: z.string().trim().min(1).max(500) }))).reason)
+    return c.json({ stopped: name })
+  })
+  app.post('/v1/me/projects/:project/agents/:agent/allow', async c => {
+    const { person, project, name } = theirs(c)
+    await platform.allow(project, name, person)
+    return c.json({ allowed: name })
+  })
   app.route('/v1/me', board(c => { const { person, projects } = mailbox(c); return { person, projects: projects() } }))
 
   // ---- operators

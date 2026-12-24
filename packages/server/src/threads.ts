@@ -9,10 +9,10 @@ import { decisionsIn } from './trace.ts'
  * matching: the decision model is looking for who it concerns. nobody: it called nobody, and concerns no agent. person: a
  * person has to decide. stuck: it ended on a problem. moving: an agent is on it. paused: the next agent is
  * offline. away: it went on in another thread, which is not over. reply: it ends on a question to a person. When nobody
- * has anything left to do: answered if whoever asked was written back to, silent if not, or if it ends on a question that
+ * has anything left to do: closed if a person said so, answered if whoever asked was written back to, silent if not, or if it ends on a question that
  * nobody came back on, noted if it was a report that expects no answer, wrong if a person marked what started it as wrong.
  */
-export type ThreadStatus = 'matching' | 'nobody' | 'person' | 'stuck' | 'silent' | 'moving' | 'paused' | 'away' | 'reply' | 'answered' | 'noted' | 'wrong'
+export type ThreadStatus = 'matching' | 'nobody' | 'person' | 'stuck' | 'silent' | 'moving' | 'paused' | 'away' | 'reply' | 'closed' | 'answered' | 'noted' | 'wrong'
 
 /** One piece of work: what somebody asked, everything said about it, and where it stands. */
 export type Thread = {
@@ -22,7 +22,7 @@ export type Thread = {
   /** Who has the next move, or where it got stuck. */
   on: string[]
   problem?: { ref: string; agent?: string; why: string }
-  /** A post of the other thread that this one waits for. */
+  /** A post of the other thread that this one waits for, or in which it ended without a word here. */
   away?: string
   /** Who marked something in it as wrong. */
   markedBy?: string
@@ -44,6 +44,7 @@ const problemOf = (state: State, { ref, suppressed, unknown, deliveries }: Decis
   if (deliveries.length === 0 && unknown.length > 0) return { ref, agent: unknown[0], why: 'unknown-recipient' }
   for (const delivery of deliveries) {
     const outcome = outcomeOf(state, ref, delivery)
+    if (['waiting', 'running'].includes(outcome) && state.agents.get(delivery.agent)?.stopped) return { ref, agent: delivery.agent, why: 'stopped-meanwhile' }
     if (outcome === 'failed') return { ref, agent: delivery.agent, why: state.work.get(deliveryKey(delivery.agent, ref))?.error ?? 'failed' }
     if (outcome === 'abandoned') return { ref, agent: delivery.agent, why: 'abandoned' }
     if (delivery.held === 'correction') continue // told when it is let back in
@@ -56,12 +57,16 @@ const asks = (text: string) => /\?["”’)\]]*(\s|$)/.test(text)
 /** Who had it when it was written, without those that come in last. */
 const received = ({ deliveries }: Decision) => deliveries.filter(d => d.mode !== 'last')
 
-/** The last post is a question, everyone has read it, and nobody came back on it. */
+/**
+ * The last post waits for a word, everyone has read it, and nobody came back on it. From an agent it is a question, since
+ * agents also tell people how things ended. From a person to another it is whatever they wrote, unless it answers them.
+ */
 function dangling(state: State, decisions: Decision[], caused: Map<string | undefined, Decision[]>): [ThreadStatus, string[]] | undefined {
   const last = decisions.findLast(d => !d.suppressed)
-  if (!last || last.correction || last.answer || last.options || received(last).length === 0 || caused.has(last.ref) || !asks(state.messages.get(last.ref)?.text ?? '')) return
-  const people = last.deliveries.filter(d => d.mode === 'told').map(d => d.agent)
-  return people.length > 0 ? ['reply', people] : ['silent', [last.sender]]
+  if (!last || last.correction || last.answer || last.options || received(last).length === 0 || caused.has(last.ref)) return
+  const asked = asks(state.messages.get(last.ref)?.text ?? ''), answered = last.cause && state.decisions.get(last.cause.ref)?.sender
+  const people = last.deliveries.filter(d => d.mode === 'told' && (asked || (isPerson(last.sender) && d.agent !== answered))).map(d => d.agent)
+  return people.length > 0 ? ['reply', people] : asked ? ['silent', [last.sender]] : undefined
 }
 
 /**
@@ -73,11 +78,11 @@ function ending(state: State, [first, ...later]: Decision[], elsewhere: Decision
   const asker = first!.sender
   // To a person, a post in their thread is a word back even when it names nobody
   const isWordBack = (d: Decision) => !d.correction && !state.corrections.has(d.ref) && d.sender !== asker
-    && (d.deliveries.some(x => x.agent === asker) || (isPerson(asker) && !isPerson(d.sender) && d.deliveries.length + d.unknown.length === 0))
+    && (d.deliveries.some(x => x.agent === asker) || (isPerson(asker) && d.deliveries.length + d.unknown.length === 0))
   const told = elsewhere.some(d => !d.correction && d.sender !== asker && d.deliveries.some(x => x.agent === asker))
   if (told || later.some(isWordBack)) return 'answered'
-  const callsNobody = first!.unknown.length === 0 && first!.deliveries.every(d => d.reasons.includes('interest'))
-  if (callsNobody && !isPerson(asker) && !asks(state.messages.get(first!.ref)?.text ?? '')) return 'noted'
+  const callsNoAgent = first!.unknown.length === 0 && first!.deliveries.every(d => d.mode === 'told' || d.reasons.includes('interest'))
+  if (callsNoAgent && !isPerson(asker) && !asks(state.messages.get(first!.ref)?.text ?? '')) return 'noted'
   return [first!, ...later].every(d => received(d).length === 0) ? 'nobody' : 'silent'
 }
 
@@ -91,16 +96,19 @@ export function threadsOf(state: State, isRunning: (agent: string) => boolean, v
   return [...Map.groupBy(visible, d => threadKey(d.forum, d.conversation)).values()].map((decisions): Thread => {
     const { conversation: id, forum } = decisions[0]!
     const asked = open(decisions, 'asked')
-    const next = open(decisions, 'running', 'waiting')
+    const next = open(decisions, 'running', 'waiting').filter(agent => !state.agents.get(agent)?.stopped)
     const working = next.filter(isRunning)
     const beyond = [...new Set(decisions.flatMap(d => follow(d.ref)))].filter(d => threadKey(d.forum, d.conversation) !== threadKey(forum, id))
     const holdingUp = beyond.findLast(d => open([d], 'asked', 'running', 'waiting').length > 0)
-    // A problem that somebody went on from is part of the story. One that nothing came after is where it got stuck.
-    const problem = decisions.filter(d => !caused.has(d.ref)).map(d => problemOf(state, d)).find(p => p)
+    // A problem that somebody went on from, or that a person wrote after, is part of the story. The others are where it got stuck.
+    const spoke = decisions.findLastIndex(d => isPerson(d.sender) && !d.suppressed)
+    const problem = decisions.filter((d, i) => !caused.has(d.ref) && i >= spoke).map(d => problemOf(state, d)).find(p => p)
+    const last = decisions.findLast(d => !d.suppressed)
     const [status, on]: [ThreadStatus, string[]] =
       asked.length > 0 ? ['person', asked]
       : working.length > 0 ? ['moving', working]
       : state.unjudged.has(decisions[0]!.ref) ? ['matching', []]
+      : last?.done ? ['closed', [last.sender]]
       : problem ? ['stuck', problem.agent ? [problem.agent] : []]
       : next.length > 0 ? ['paused', next]
       : holdingUp ? ['away', open([holdingUp], 'asked', 'running', 'waiting')]
@@ -113,7 +121,7 @@ export function threadsOf(state: State, isRunning: (agent: string) => boolean, v
     /** Nobody takes it: it is back with the person it is for. */
     const back = isPerson(asker) ? asker : personOf(state.agents.get(asker)?.owner ?? '')
     return {
-      id, forum, status, on: status === 'nobody' ? [back] : on, problem: status === 'stuck' ? problem : undefined, away: status === 'away' ? holdingUp?.ref : undefined,
+      id, forum, status, on: status === 'nobody' ? [back] : on, problem: status === 'stuck' ? problem : undefined, away: status === 'away' ? holdingUp?.ref : status === 'silent' ? beyond.at(-1)?.ref : undefined,
       markedBy: decisions.map(d => state.corrections.get(d.ref)?.by).find(by => by),
       restsOn: decisions.map(d => restsOn(state, d.ref)).find(ref => ref && !refs.has(ref)),
       refs: decisions.map(d => d.ref),

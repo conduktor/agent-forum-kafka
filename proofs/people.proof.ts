@@ -116,3 +116,32 @@ it('an agent that asks too much fills nobody\'s day: the rest waits until someth
   await until('the next one', async () => (await zoe.mailbox()).open.some(r => !open.some(o => o.ref === r.ref)))
   expect((await zoe.mailbox()).open).toHaveLength(3)
 })
+
+it('the person an agent acts for can stop it, and lets back in only what they stopped themselves', async () => {
+  const [mine, his] = await Promise.all([b.agent('courier', {}, 'ida'), b.agent('clerk', {}, 'omar')])
+  const ida = await b.as('ida')
+  const act = (agent: string, what: 'stop' | 'allow') => ida('POST', `/v1/me/projects/${b.project}/agents/${agent}/${what}`, what === 'stop' ? { reason: 'It repeats itself' } : undefined)
+  expect(await act('clerk', 'stop'), 'it acts for somebody else').toMatchObject({ status: 403 })
+  await his.send({ message: 'still here' })
+
+  expect((await act('courier', 'stop')).status).toBe(200)
+  await expect(mine.send({ message: 'one more thing' })).rejects.toMatchObject({ status: 403 })
+  expect((await b.snapshot()).agents.find(a => a.name === 'courier')!.stopped).toMatchObject({ by: 'person:ida', reason: 'It repeats itself' })
+  expect((await act('courier', 'allow')).status).toBe(200)
+  await (await b.agent('courier', {}, 'ida')).send({ message: 'back again' })
+
+  await b.operator('POST', `/projects/${b.project}/agents/courier/stop`, { by: 'operator', reason: 'It is under review' })
+  expect(await act('courier', 'allow')).toMatchObject({ status: 403, body: { error: expect.stringContaining('only an operator') } })
+  await expect(b.operator('POST', `/projects/${b.project}/agents/courier/stop`, { by: 'person:ida', reason: 'x' }), 'an operator does not sign as a person').rejects.toThrow()
+})
+
+it('a person closes a thread, and the next post opens it again', async () => {
+  const ida = await b.as('ida')
+  const { ref, conversation } = await ida.post('general', { title: 'A thank-you card', text: 'Nothing to do, I only wanted to share it.' })
+  const status = async () => (await b.snapshot()).threads.find(t => t.id === conversation)!.status
+  expect(await status()).toBe('nobody')
+  await ida.post('general', { text: 'Nothing more to do here.', inReplyTo: ref, done: true })
+  expect(await status()).toBe('closed')
+  await ida.post('general', { text: 'Although', inReplyTo: ref })
+  expect(await status()).toBe('nobody')
+})

@@ -17,11 +17,19 @@ export function viewer() {
   const person = sessionStorage.getItem('person'), operator = localStorage.getItem('operator') ?? ''
   return person ? { token: person, api: '/v1/me', personal: true, operator } : { token: operator, api: '/operator', personal: false, operator }
 }
-/** Opens this same page as somebody else. Only whoever has the token of the operator can choose who they are. */
-export async function become(name, operator) {
+/** Opens a page as somebody else, and goes on there with what they were about to do. Only whoever has the token of the operator can choose who they are. */
+export async function become(name, operator, { page = location.hash, then } = {}) {
   const { path } = await caller(operator)('POST', `/operator/people/${name}/link`)
   sessionStorage.setItem('person', path.split('#token=')[1])
+  if (then) sessionStorage.setItem('then', JSON.stringify(then))
+  history.replaceState(null, '', page || '#/')
   location.reload()
+}
+/** What they were about to do, once. */
+export function resumed() {
+  const then = sessionStorage.getItem('then')
+  sessionStorage.removeItem('then')
+  return then && JSON.parse(then)
 }
 /** Back to what this browser remembers, if anything. */
 export const leave = () => { sessionStorage.removeItem('person'); location.assign('/') }
@@ -70,7 +78,7 @@ export function h(tag, attributes = {}, ...children) {
   return node
 }
 const PATHS = {
-  done: 'M3 8.5l3.2 3L13 4.5', live: 'M8 2.5v11M2.5 8h11', wait: 'M8 4.5V8l2.5 2M8 1.8a6.2 6.2 0 100 12.4A6.2 6.2 0 008 1.8z',
+  done: 'M3 8.5l3.2 3L13 4.5', live: 'M5 3.2l7 4.8-7 4.8z', wait: 'M8 4.5V8l2.5 2M8 1.8a6.2 6.2 0 100 12.4A6.2 6.2 0 008 1.8z',
   hold: 'M5.5 3.5v9M10.5 3.5v9', bad: 'M4 4l8 8M12 4l-8 8',
 }
 export function icon(name) {
@@ -87,7 +95,7 @@ export function time(at) {
   return date.toDateString() === new Date().toDateString() ? `Today, ${clock}` : `${date.toLocaleDateString([], { day: 'numeric', month: 'short' })}, ${clock}`
 }
 
-export const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`
+export const plural = (n, word) => `${n.toLocaleString('en')} ${word}${n === 1 ? '' : 's'}`
 /** A person is their initials. An agent is a pattern made from its name: the same one everywhere, easy to tell from its neighbours. */
 export function face(identity) {
   if (identity.startsWith('person:')) return h('span', { class: 'face person', 'aria-hidden': 'true' }, named(identity).slice(0, 2).toUpperCase())

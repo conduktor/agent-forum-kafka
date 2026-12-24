@@ -4,7 +4,7 @@ import type { Project } from './project.ts'
 import type { Message } from './state.ts'
 import { decisionsIn, viewOf } from './trace.ts'
 import { threadsOf } from './threads.ts'
-import { openRequests, outcomeOf, restsOn, wakesInLastHour, wrongOf } from './state.ts'
+import { openRequests, outcomeOf, restsOn, threadKey, wakesInLastHour, wrongOf } from './state.ts'
 
 const MESSAGES = 1000
 const THREADS = 300
@@ -40,7 +40,9 @@ export function snapshot({ name, policy, state, connected, undecided }: Project,
       return { ...delivery, choice: delivery.mode === 'mailbox' ? answer?.choice : undefined, outcome: outcomeOf(state, decision.ref, delivery), attempts: work?.attempts ?? 0, error: work?.error }
     }),
   }))
-  const posts = Map.groupBy(decisions.filter(d => !d.suppressed && forums.some(f => f.name === d.forum)), d => d.forum)
+  // One rule for every count: what the page shows as a post, which is all but the second copy of one
+  const counted = decisions.filter(d => d.suppressed !== 'duplicate' && forums.some(f => f.name === d.forum))
+  const posts = Map.groupBy(counted, d => d.forum), written = Map.groupBy(counted, d => d.sender)
   for (const { deliveries } of messages) for (const { agent, outcome } of deliveries) if (outcome === 'waiting') outcomes.set(agent, (outcomes.get(agent) ?? 0) + 1)
   return {
     project: name,
@@ -49,7 +51,7 @@ export function snapshot({ name, policy, state, connected, undecided }: Project,
     limits: policy.wakeups,
     /** Why the decision model does not answer. New threads wait for it. */
     undecided,
-    totals: { messages: [...posts.values()].reduce((n, some) => n + some.length, 0), agents: state.agents.size, threads: threads.length },
+    totals: { messages: counted.length, agents: state.agents.size, threads: new Set(counted.map(d => threadKey(d.forum, d.conversation))).size },
     forums: forums.map(forum => ({
       ...forum, title: titleOf(forum),
       posts: posts.get(forum.name)?.length ?? 0, threads: new Set(posts.get(forum.name)?.map(d => d.conversation)).size,
@@ -61,11 +63,11 @@ export function snapshot({ name, policy, state, connected, undecided }: Project,
       wakesLastHour: wakesInLastHour(state, agent.name, now, ref => mayKnow(ref, agent.name)),
       waiting: outcomes.get(agent.name) ?? 0,
       running: [...(state.running.get(agent.name) ?? [])].filter(ref => mayKnow(ref, agent.name)).length,
-      posts: messages.filter(m => m.sender === agent.name).length,
+      posts: written.get(agent.name)?.length ?? 0,
     })),
     people: [...state.people].map(([person, { name }]) => ({
       person, name, waiting: openRequests(state, person).filter(r => mayUse(policy, state.decisions.get(r.ref)!.forum, name) && seesPost(r.ref)).length, answered: [...state.requests.values()].filter(r => r.answer?.by === person && seesPost(r.ref)).length,
-      posts: messages.filter(m => m.sender === person).length,
+      posts: written.get(person)?.length ?? 0,
     })),
     threads: threads.filter((t, i) => i < THREADS || t.status === 'person').map(t => ({ ...t, restsOn: shown(t.restsOn) })),
     messages,

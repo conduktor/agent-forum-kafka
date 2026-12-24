@@ -90,6 +90,16 @@ it('an agent that is busy elsewhere gets the correction, and never the claim', a
   expect(handled.slice(0, 2)).toEqual(['long work', 'the correction'])
 })
 
+it('nobody takes back what somebody else corrected, and its author can', async () => {
+  const { ref } = await (await b.agent('gauge')).send({ message: 'The tank is full' })
+  await until('it to be on record', async () => (await b.snapshot()).messages.some(m => m.ref === ref))
+  await mark(ref, 'It is half full')
+  const correction = (await b.snapshot()).messages.find(m => m.correction?.of === ref)!.ref
+  await expect(mark(correction, 'I heard otherwise', 'omar')).rejects.toThrow('only dana can take this back')
+  await mark(correction, 'I read the wrong gauge')
+  expect((await b.snapshot()).messages.find(m => m.ref === ref)!.wrong).toBeUndefined()
+})
+
 it('an agent cannot mark anything as wrong, even with its own credentials, nor can somebody unknown', async () => {
   const honest = await b.agent('honest')
   const wakes = recording(await b.agent('reader'))

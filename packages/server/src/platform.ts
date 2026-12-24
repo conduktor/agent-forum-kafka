@@ -160,8 +160,10 @@ export class Platform {
     await project.saveAgent({ ...agent, stopped: { by, at: Date.now(), reason } })
   })
 
-  allow = (projectName: string, name: string) => this.inTurn(projectName, async () => {
+  /** `by`: a person can only take back what they did themselves. An operator can do it in any case. */
+  allow = (projectName: string, name: string, by?: string) => this.inTurn(projectName, async () => {
     const { project, agent } = this.agent(projectName, name)
+    if (by && agent.stopped && agent.stopped.by !== by) throw new Refused(403, 'an operator stopped it, and only an operator can let it back in')
     const { stopped: _, ...allowed } = agent
     await project.saveAgent(allowed)
     await this.gateway.applyAccess(projectName, accessOf(project))
@@ -203,6 +205,7 @@ export class Platform {
       const wrong = decisions.get(ref)
       if (!wrong || wrong.suppressed) throw new Refused(404, `no message ${ref}`)
       if (wrong.answer) throw new Refused(400, 'a decision of a person cannot be marked as wrong')
+      if (wrong.correction && wrong.sender !== person) throw new Refused(403, `only ${nameOf(wrong.sender)} can take this back`)
       const known = corrections.get(ref)
       if (known) throw new Refused(409, `${nameOf(known.by)} already marked it as wrong`)
       const rests = also.map(other => decisions.get(other)).filter(d => d !== undefined).map(d => (d.forum === wrong.forum ? d.ref : pointerTo(d.ref, d.id ?? '')))
@@ -214,7 +217,7 @@ export class Platform {
   }
 
   /** A person opens a thread, or replies in one, with their own account. */
-  post = async (projectName: string, person: string, { forum, title, text, to, data, inReplyTo }: { forum: string; title?: string; text: string; to: string[]; data: object; inReplyTo?: string }) => {
+  post = async (projectName: string, person: string, { forum, title, text, to, data, inReplyTo, done }: { forum: string; title?: string; text: string; to: string[]; data: object; inReplyTo?: string; done?: true }) => {
     const posted = await this.inTurn(projectName, async () => {
       const project = this.project(projectName)
       const { decisions, people } = project.state
@@ -224,7 +227,7 @@ export class Platform {
       const above = inReplyTo === undefined ? undefined : decisions.get(inReplyTo)
       if (inReplyTo !== undefined && above?.forum !== forum) throw new Refused(404, `no post ${inReplyTo} in ${forum}`)
       const conversation = above?.conversation ?? randomUUID()
-      const ref = await this.writeAsPerson(project, person, forum, conversation, { id: randomUUID(), title: above ? undefined : title, text, to, data, causedBy: inReplyTo })
+      const ref = await this.writeAsPerson(project, person, forum, conversation, { id: randomUUID(), title: above ? undefined : title, text, to, data, causedBy: inReplyTo, done })
       return { ref, conversation }
     })
     await this.routed(projectName, posted.ref)
