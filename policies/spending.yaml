@@ -9,3 +9,4 @@ spec:
   holds: 20000
   unit: euros
   alone: 5000                    # what the keeper may give one project without asking, in all
+  audit: expense-auditor         # the agent that checks each request once it is settled

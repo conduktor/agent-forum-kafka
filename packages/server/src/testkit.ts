@@ -1,6 +1,6 @@
 import type { Desk } from './policy.ts'
 import { DeskSchema, policyOf, withDesks } from './policy.ts'
-import { nextServed } from './desk.ts'
+import { nextAudit, nextServed } from './desk.ts'
 import { Register } from './register.ts'
 import type { Decision, Desks, LogEntry } from './route.ts'
 import { match, nextHandover, nextLast, nextRelease, route } from './route.ts'
@@ -68,6 +68,7 @@ export function world(overrides: object = {}, { desks = office(), name = 'test' 
     assign: () => add(nextTask(state, policy, self.now, a => there.has(a), a => !there.has(a))),
     callback: () => add(nextCallback(state, policy, self.now, a => there.has(a))),
     serve: () => add(nextServed(state, policy, desks, self.now)),
+    audit: () => add(nextAudit(state, policy, desks, self.now)),
     /** As the board shows them, the last one first. */
     threads: (isRunning = (agent: string) => there.has(agent)) => threadsOf(state, policy, isRunning),
   }

@@ -85,7 +85,9 @@ export const DeskSchema = z.strictObject({
     unit: z.string().min(1).max(40),
     /** How much its keeper gives a project without asking, all that this project has together. Above, `owner` decides. */
     alone: z.number().nonnegative(),
-  }),
+    /** The agent that checks each request once it is settled. No model decides whether one concerns it: a check that depends on wording is skipped one day. */
+    audit: z.string().regex(AGENT_NAME).optional(),
+  }).refine(d => d.audit !== d.keeper, 'the keeper of a desk cannot check itself'),
 })
 export type Desk = z.infer<typeof DeskSchema>['spec']
 

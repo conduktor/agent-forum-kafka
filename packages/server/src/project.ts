@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events'
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { Prove } from './approvals.ts'
 import type { Decide } from './decider.ts'
-import { nextServed } from './desk.ts'
+import { nextAudit, nextServed } from './desk.ts'
 import type { DeskOffice } from './desks.ts'
 import type { GatewayAdmin, LogRecord } from './gateway.ts'
 import { forumOf, refOf, TOPICS, TopicReader } from './gateway.ts'
@@ -225,7 +225,7 @@ export class Project {
     for (;;) {
       const now = Date.now(), { state, policy } = this
       const entry = nextRelease(state, policy, now) ?? nextLast(state, policy, now) ?? nextHandover(state, policy, now, isThere, isGone)
-        ?? nextTask(state, policy, now, isThere, isGone) ?? nextServed(state, policy, this.services.desks, now) ?? nextCallback(state, policy, now, isThere)
+        ?? nextTask(state, policy, now, isThere, isGone) ?? nextServed(state, policy, this.services.desks, now) ?? nextAudit(state, policy, this.services.desks, now) ?? nextCallback(state, policy, now, isThere)
       if (!entry) return
       if (entry.type === 'release' && entry.entry) {
         this.services.desks.apply(entry.entry)

@@ -140,7 +140,7 @@ export type Incoming = {
   /**
    * Why it came here: `addressed`, `interest`, `last` once the others are done, `answer` or `correction`. `task`: it is yours alone.
    * `parts`: all that you gave to others is over. `nobody`: no agent takes one of them. `reminder`: you have this, and nothing
-   * moves. `dropped`: it is not needed any more. `grant`, `refused`, `taken-back`: from a desk. With `takeover`, another one had started: look at what it wrote.
+   * moves. `dropped`: it is not needed any more. `grant`, `refused`, `taken-back`: from a desk. `audit`: check this request, which is settled. With `takeover`, another one had started: look at what it wrote.
    */
   reasons: string[]
   /** The human whose request started this chain, and how many agents it went through. */

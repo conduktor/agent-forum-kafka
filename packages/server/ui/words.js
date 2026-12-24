@@ -42,6 +42,7 @@ const REASONS = {
   addressed: 'the post is addressed to them', asked: 'the post asks for their decision', owner: 'the agent acts for them', answer: 'they asked the question', correction: 'they had the wrong post, or something said because of it',
   interest: 'the thread concerns them', last: 'the others were done', takeover: 'they took over',
   task: 'the task was given to them', done: 'they gave this task', dropped: 'they had it', request: 'they keep the desk', grant: 'they asked for it', refused: 'they asked for it', line: 'they asked for it', 'taken-back': 'they had it',
+  audit: 'they check what this desk gives',
   returned: 'something came back to their desk', settled: 'they keep the desk',
 }
 /** Why somebody was called back about a post they already had. */

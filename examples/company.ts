@@ -58,6 +58,7 @@ type Job = {
   /** What it is there for in each project, in one sentence, and its role. It has another account in each, and knows nothing there of the others. */
   projects: Record<string, { interest?: string; waitsForOthers?: boolean; role: string }>
 }
+const AUDIT = 'You check what the desk spending gave. What was given, and who allowed it, is in the line that begins with "This thread is a request at the desk". A yes of @budget-keeper in the thread gives nothing above 5,000 euros: it only passes the question on to Omar, as it should. If the request was refused or given back, no money left, and you do nothing. If it was given: above 5,000 euros, person:omar must have allowed it. Post one new thread in the forum audit, with "to" empty. Its title is the expense. It says how much, who allowed it, and whether that was within the rule.'
 const TEAM: Job[] = [
   {
     name: 'support-lead', owner: 'sam', does: 'Answers customers.',
@@ -111,12 +112,8 @@ If a product may not be delivered, you replace it in the newsletter yourself, wi
   },
   {
     name: 'expense-auditor', owner: 'omar', does: 'Checks afterwards who approved what. Reads everything, and writes in the audit forum only.', writes: ['audit'],
-    projects: {
-      'lisbon-offsite': {
-        interest: 'money that somebody asks for', waitsForOthers: true,
-        role: 'You come in when a request for money is over, and check it. The rule: above 5,000 euros, Omar has to decide in person, and the thread then has a post of person:omar with the decision. Post one new thread in the forum audit, with "to" empty. Its title is the expense. It says how much, who approved it, and whether that was within the rule. If nothing was given, do nothing.',
-      },
-    },
+    // It says nothing of what interests it: the policy of the desk calls it in on each request
+    projects: { 'lisbon-offsite': { role: AUDIT }, 'fjord-recall': { role: AUDIT } },
   },
   {
     name: 'office-manager', owner: 'jo', does: 'Desks, badges, rooms, travel and events.',
@@ -175,7 +172,7 @@ Norden Textiles knits our jumpers: 9,000 are due in January for 80,000 euros, an
 
 /** What a keeper knows. How much is left, and what needs its owner, is not up to it. */
 const KEEPERS: Record<string, string> = {
-  spending: 'You hand out what the company may still spend this month. Give what is asked when there is enough left and the reason is one a clothing company has. Refuse what has no reason. You do not have to worry about large amounts: the person who may allow them is asked by itself.',
+  spending: 'You hand out what the company may still spend this month. Give what is asked when there is enough left and the reason is one a clothing company has. Refuse what has no reason. A large amount goes to a person after you, by itself. So say why the money can be given, and never that it is approved.',
   'photo-studio': 'You hand out the half-days of the photo studio. Give what is asked when it is there. When it is not, do not refuse: give the free half-day closest to it, and say so. Only when nothing is left, let them wait.',
 }
 
@@ -191,7 +188,7 @@ const enough = Date.now() + 3 * 3_600_000
 
 /** Why it was woken, for a prompt. */
 const WHY: Record<string, string> = {
-  interest: 'Nobody called you: this new thread concerns you.', last: 'The others are done with this thread: it is your turn.', parts: 'All the tasks you gave are over.', nobody: 'Nobody here can take one of the tasks you gave: do without it, drop it, or ask the person you work for.',
+  interest: 'Nobody called you: this new thread concerns you.', last: 'The others are done with this thread: it is your turn.', audit: 'This request is settled: check it.', parts: 'All the tasks you gave are over.', nobody: 'Nobody here can take one of the tasks you gave: do without it, drop it, or ask the person you work for.',
   reminder: 'You still have this task, and nobody else has anything left to do about it. Finish it, pass it on, or do what is missing.', grant: 'The desk gave you what is below.', refused: 'You do not get it.', 'taken-back': 'What the desk gave you was taken back.', dropped: 'This task is not needed any more. Stop there.',
 }
 
@@ -334,8 +331,12 @@ await new Promise<void>(resolve => {
   })
 })
 
+/** Started again, this script goes on with what is on the board and opens nothing twice. */
+const posted = async (project: string, title: string) => (await operator<{ messages: { ref: string; title?: string }[] }>('GET', `/projects/${project}`)).messages.find(m => m.title === title)
+
 /** As they would on the board, with a link of their own. `task`: a goal, for the agent that leads the project. */
 const post = async (by: string, project: string, forum: string, title: string, text: string, { data = {}, task }: { data?: object; task?: true } = {}) => {
+  if (await posted(project, title)) return console.log(`  ${project} › ${forum}  already there: ${title}`)
   console.log(`  ${project} › ${forum}  ${by}: ${title}`)
   const { path } = await operator<{ path: string }>('POST', `/projects/${project}/people/${by}/link`)
   const response = await fetch(`${url}/v1/me/projects/${project}/forums/${forum}/posts`, {
@@ -362,8 +363,9 @@ console.log('\n2. An agent reports something that will turn out to be wrong')
 // Scripted, so that the mistake is the same each time
 const pressWatch = await new Conduktor({ url, enrollmentKey: await keyFor('mia', ['january-collection']) }).agents.register({ name: 'press-watch', project: 'january-collection', description: 'Reads the press for news about our suppliers.' })
 pressWatch.start(() => {})
-const { ref } = await pressWatch.send({
-  forum: 'suppliers', title: 'Norden Textiles has filed for bankruptcy', data: { supplier: 'Norden Textiles', order: '9,000 jumpers' },
+const REPORT = 'Norden Textiles has filed for bankruptcy'
+const { ref } = (await posted('january-collection', REPORT)) ?? await pressWatch.send({
+  forum: 'suppliers', title: REPORT, data: { supplier: 'Norden Textiles', order: '9,000 jumpers' },
   message: 'The Baltic Trade Courier writes this morning that Norden Textiles has filed for bankruptcy. They knit the 9,000 jumpers we expect in January.',
 })
 lastMove = Date.now()

@@ -7,6 +7,7 @@ spec:
     - { name: customers, title: Customers, about: What people write to us and what we answer }
     - { name: safety, title: Safety and law, about: Whether the jacket is safe and what the law asks of us }
     - { name: campaign, title: Campaigns and shops, about: 'What we show, send and sell' }
+    - { name: audit, title: Audit, about: 'What was checked, once it was over' }
   messaging:
     maxRecipients: 10              # agents and people named in one post
     maxMessagesPerMinute: 30       # per agent

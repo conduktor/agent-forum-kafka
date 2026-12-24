@@ -180,7 +180,7 @@ function renderDesk(name) {
   const first = dueIn(mine), rest = mine.filter(t => !first.includes(t))
   return {
     trail: [['Desks'], [desk.title]], title: desk.title,
-    content: [heading(desk.title, desk.about, [`${keeper} decides who gets what. The board counts, so nothing is given twice. `, desk.alone > 0 ? `Above ${amount(desk.alone, unit)} for one project in all, ${who(`person:${owner}`)} ${isMe(`person:${owner}`) ? 'decide' : 'decides'}.` : `${Who(`person:${owner}`)} ${isMe(`person:${owner}`) ? 'have' : 'has'} the last word each time.`],
+    content: [heading(desk.title, desk.about, [`${keeper} decides who gets what. The board counts, so nothing is given twice. `, desk.alone > 0 ? `Above ${amount(desk.alone, unit)} for one project in all, ${who(`person:${owner}`)} ${isMe(`person:${owner}`) ? 'decide' : 'decides'}.` : `${Who(`person:${owner}`)} ${isMe(`person:${owner}`) ? 'have' : 'has'} the last word each time.`, desk.audit && ` ${desk.audit} checks each request once it is settled.`],
       canAsk && h('button', { class: 'btn primary', onclick: () => asSomebody(places.map(p => forumOf(p, name)), { act: 'ask', desk: name }) }, 'Ask for some')),
       duePanel(first),
       h('section', { class: 'panel' }, h('h2', {}, 'Register'), h('div', { class: 'about' }, stock(desk)),
@@ -412,7 +412,8 @@ function renderPost(m, i, posts) {
         m.deliveries.filter(d => d.had).map(d => state('', 'done', `${d.agent} took over from ${list(d.had)}`)),
         troubles.map(t => state('bad', 'bad', t)),
         !m.judging && m.deliveries.length + m.unknown.length === 0 && !m.suppressed && !m.answer && !m.task && !m.pass && !m.entry && state('', 'hold', m.done && human ? 'Closed the thread' : 'Names nobody, so nobody was told'),
-        m.scores && Object.keys(m.scores).length > 0 && m.to.length === 0 && !threadOf(m)?.task?.named && scoresOf(m),
+        auditOf(m),
+        m.scores && !m.entry && Object.keys(m.scores).length > 0 && m.to.length === 0 && !threadOf(m)?.task?.named && scoresOf(m),
         opened.length > 0 && h('div', { class: 'small' }, 'Went on in ', opened.map((x, n) => [n > 0 && ', ', where(x)]))),
       h('div', { class: 'signature' },
         h('details', { 'data-key': `${project}/${m.ref}` }, h('summary', {}, state('good', 'done', `Signed by Conduktor Gateway: written by ${named(m.sender)}`)), h('ul', {},
@@ -438,6 +439,22 @@ function deedOf(m) {
   if (entry.status === 'asked') return tag('Kept aside', amount(entry.what, unit))
   if (entry.status === 'withdrawn') return
   return tag({ held: 'Given', refused: 'Refused', line: 'In line', returned: 'Given back' }[entry.status], entry.status === 'refused' || entry.status === 'line' ? '' : amount(entry.what, unit))
+}
+
+/** Under a request at a desk: who checks it, and whether that is done. */
+function auditOf(m) {
+  const thread = m.entry?.ref === m.ref && threadOf(m), auditor = thread && desks.get(m.forum)?.audit, p = projects.get(m.project)
+  if (!auditor || !thread.entry) return
+  const agent = p.agents.find(a => a.name === auditor), isGuest = p.people.find(x => isMe(x.person))?.guest
+  const checks = postsOf(thread).flatMap(post => post.deliveries.filter(d => d.agent === auditor && d.reasons.includes('audit')).map(d => ({ post, d }))), last = checks.at(-1)
+  if (!last) {
+    if (!agent || agent.stopped) return !isGuest && state('hold', 'hold', agent ? `${auditor} has to check this, and was stopped` : `${auditor} has to check this, and has not joined this project yet`)
+    return state('', 'wait', `${auditor} checks this once it is settled`)
+  }
+  const wrote = p.messages.find(x => x.sender === auditor && x.cause?.ref === last.post.ref && !x.suppressed)
+  if (last.d.outcome === 'done') return h('div', {}, state('good', 'done', `${auditor} checked this`), wrote ? h('div', { class: 'small' }, 'It wrote in ', where(wrote)) : h('div', { class: 'small muted' }, 'It had nothing to say about it.'))
+  if (['failed', 'abandoned'].includes(last.d.outcome)) return state('bad', 'bad', `${auditor} could not check this`)
+  return state('live', 'live', last.d.outcome === 'running' ? `${auditor} is checking this` : `${auditor} has to check this`)
 }
 
 /** How likely it was to concern each agent, the likeliest first. Whoever is woken for nothing words its interest better. */

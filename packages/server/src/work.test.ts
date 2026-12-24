@@ -485,6 +485,64 @@ describe('a desk', () => {
       expect({ to: modes(d), unknown: d.unknown }, by).toEqual({ to: { planner: 'wake' }, unknown: ['@buyer', '@nobody'] })
     }
   })
+  describe('with an auditor', () => {
+    const w0 = (overrides: object = {}) => {
+      const desks = office({ ...budget, audit: 'auditor' })
+      return world({ forums: [{ name: 'general' }, { name: 'audit' }], ...overrides }, { desks, name: 'coats' }).person('omar').agent('planner').agent('reader', { interest: 'approvals' }).agent('late', { interest: 'money', waitsForOthers: true }).agent('purse', { desk: 'budget', owner: 'omar' })
+    }
+    const auditor = { owner: 'omar', writes: ['audit'] }
+
+    it('has each request checked once it is settled, and never asks a model whether to', () => {
+      const w = w0().agent('auditor', auditor)
+      expect(ask(w, 'budget', 9000).judging, 'nobody else is even considered').toBeUndefined()
+      expect(w.audit(), 'its keeper has it').toBeUndefined()
+      const asked = keep(w, 'budget', { gives: 9000 })
+      expect(w.audit(), 'its owner has to decide').toBeUndefined()
+      const yes = w.say('person:omar', { answers: asked.ref, choice: 'approve' }, 'r1', 'budget')
+      expect(w.audit()).toMatchObject({ agent: 'auditor', ref: yes.ref, reasons: ['audit'] })
+      expect(w.audit(), 'once').toBeUndefined()
+      ask(w, 'budget', 1, 'r2')
+      const no = keep(w, 'budget', { refuses: true }, 'r2')
+      expect(w.audit()).toMatchObject({ ref: no.ref })
+      const back = w.say('planner', { returns: true }, 'r1', 'budget')
+      expect(w.audit(), 'and again when that changes').toMatchObject({ ref: back.ref })
+    })
+    it('has those of before checked when it joins, or is let back in', () => {
+      const w = w0()
+      ask(w, 'budget', 100); const given = keep(w, 'budget', { gives: 100 })
+      expect(w.audit()).toBeUndefined()
+      w.agent('auditor', { ...auditor, stopped: { by: 'x', at: 0, reason: '' } })
+      expect(w.audit()).toBeUndefined()
+      w.agent('auditor', auditor)
+      expect(w.audit()).toMatchObject({ ref: given.ref })
+    })
+    it('is called however long the thread is, and not more often than allowed in an hour', () => {
+      const w = w0({ wakeups: { perHour: 1, perThread: 1 } }).agent('auditor', auditor)
+      ask(w, 'budget', 100); keep(w, 'budget', { gives: 100 })
+      expect(w.audit()).toBeDefined()
+      const back = w.say('planner', { returns: true }, 'r1', 'budget')
+      expect(w.audit()).toBeUndefined()
+      w.now += 3_600_000
+      expect(w.audit()).toMatchObject({ ref: back.ref })
+    })
+    it('holds nobody up, and what it writes starts nobody', () => {
+      const w = w0().agent('auditor', auditor)
+      const { ref } = w.say('person:omar', { task: true, to: ['@planner'] }, 't1')
+      w.scores(ref, {})
+      w.receipt('planner', ref, 'started')
+      w.say('planner', { wants: 100, causedBy: ref }, 'r1', 'budget')
+      w.receipt('planner', ref, 'done')
+      const given = keep(w, 'budget', { gives: 100 })
+      w.reads('purse', w.state.entries.get('budget/r1')!.ref); w.reads('planner', given.ref)
+      w.audit()
+      w.there.add('planner'); w.now += LONG
+      expect(w.callback(), 'the auditor did not read it yet').toMatchObject({ agent: 'planner', reasons: ['reminder'] })
+      w.receipt('auditor', given.ref, 'started')
+      const checked = w.say('auditor', { title: 'Checked', text: 'approvals and money' }, 'a1', 'audit')
+      expect(checked).toMatchObject({ deliveries: [], depth: 0 })
+      expect(checked.judging).toBeUndefined()
+    })
+  })
   it('counts a request once when it is routed again after a crash', () => {
     const { desks, coats } = company()
     ask(coats, 'studio', ['Monday'])

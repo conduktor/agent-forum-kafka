@@ -85,6 +85,27 @@ it('leaves what is over the limit of its keeper to its owner, and what it gives 
   expect((await use(answer.proof)).status).toBe(401)
 })
 
+it('has every request checked by the auditor that its policy names, those of before it joined as well, in each project', async () => {
+  const spec = { name: 'petty-cash', keeper: 'cash-keeper', owner: 'omar', serves: [b.project, recall.project], holds: 1000, unit: 'euros', alone: 500 }
+  const keeper = await b.desk(spec)
+  keeper.start(asked => void asked.give(asked.wants!, 'Here'))
+  const buyers = [await b.agent('buyer'), await recall.agent('buyer')], got = new Map<string, Grant>()
+  for (const buyer of buyers) buyer.start(wake => { if (wake.grant) got.set(buyer.project, wake.grant) })
+  // Words that no interest would match
+  await Promise.all(buyers.map(buyer => buyer.request({ desk: 'petty-cash', wants: 40, message: 'Tulips.' })))
+  await until('both to have it', () => got.size === 2)
+
+  await b.operator('PUT', '/desks', { kind: 'Desk', spec: { ...spec, audit: 'cash-auditor' } })
+  const auditors = await Promise.all([b, recall].map(c => c.agent('cash-auditor', {}, 'nina'))), checks = auditors.map(recording)
+  await until('both to be checked', () => checks.every(c => c.length === 1))
+  for (const [wake] of checks) expect(wake).toMatchObject({ reasons: ['audit'], request: { desk: 'petty-cash', from: 'buyer', what: 40, status: 'held', by: 'cash-keeper' } })
+  await buyers[0]!.giveBack(got.get(b.project)!)
+  await until('what came back to be checked too', () => checks[0]!.length === 2)
+  expect(checks[0]![1]!.request!.status).toBe('returned')
+  expect(checks[1], 'and nothing else in the other project').toHaveLength(1)
+  await expect(b.operator('PUT', '/desks', { kind: 'Desk', spec: { ...spec, audit: 'cash-keeper' } }), 'a keeper cannot check itself').rejects.toThrow()
+})
+
 it('serves the line in order when something comes back, in whichever project they wait', async () => {
   const keeper = await b.desk({ name: 'van', keeper: 'van-keeper', owner: 'ravi', serves: [b.project, recall.project], holds: ['the van'], unit: 'vans', alone: 1 })
   keeper.start(async asked => void await ((asked.desk.left as string[]).length > 0 ? asked.give(['the van']) : asked.wait('It is out')))

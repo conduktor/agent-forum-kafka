@@ -5,7 +5,7 @@ import type { Entry, Register } from './register.ts'
 import type { Body, Decision, Desks, Release } from './route.ts'
 import { holdReason, SETTLED_MS } from './route.ts'
 import type { Delivery, State } from './state.ts'
-import { deliveryKey, isOngoing, threadKey } from './state.ts'
+import { deliveryKey, isOngoing, threadKey, wakesInLastHour } from './state.ts'
 
 /** What the owner of a desk answers when its keeper may not give something alone. The first one gives it. */
 const YES_NO = ['approve', 'reject']
@@ -71,6 +71,22 @@ export function routeAtDesk(state: State, policy: Policy, desk: Desk, register: 
   return {
     ...answered, options: YES_NO, entry: { ...next, status: 'asked', what },
     deliveries: [full ? { agent: owner, reasons: ['asked'], mode: 'held', held: full } : { agent: owner, reasons: ['asked'], mode: 'mailbox' }, ...(applicant === personOf(desk.owner) ? [] : [{ agent: applicant, reasons: ['asked'], mode: 'told' as const }])],
+  }
+}
+
+/**
+ * The auditor of a desk, once a request is settled, and again each time that changes. It follows from the register and not
+ * from a delivery made when the request came in: an auditor that joins later still gets those of before.
+ */
+export function nextAudit(state: State, policy: Policy, { serving }: Pick<Desks, 'serving'>, now: number): Release | undefined {
+  for (const { thread, status, ref: asked } of state.entries.values()) {
+    if (['open', 'line', 'asked'].includes(status)) continue
+    const auditor = state.agents.get(serving(policy.project, state.decisions.get(asked)!.forum)?.audit ?? '')
+    if (!auditor || auditor.stopped) continue
+    const ref = state.threads.get(thread)?.findLast(r => state.decisions.get(r)!.entry?.status === status)
+    if (!ref || state.delivered.get(auditor.name)?.has(ref) || !mayUse(policy, state.decisions.get(ref)!.forum, auditor)) continue
+    // However long the thread is. When it was called too often this hour, it comes later
+    if (wakesInLastHour(state, auditor.name, now) < policy.wakeups.perHour) return { type: 'release', at: now, ref, agent: auditor.name, reasons: ['audit'] }
   }
 }
 

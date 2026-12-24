@@ -235,7 +235,7 @@ export function route(state: State, policy: Policy, incoming: Incoming, now: num
   const task = state.tasks.get(thread), isHolder = !person && task?.holder === sender && isOngoing(state, task)
   const isDropped = !person && !isHolder && task && isOngoing(state, task) && openerOf(state, task)?.agent === sender && body.done
   // The platform calls it in once the work is over. What it says is not one more step of that work
-  const comesLast = parent?.deliveries.some(d => d.agent === sender && d.reasons.includes('last'))
+  const comesLast = parent?.deliveries.some(d => d.agent === sender && (d.reasons.includes('last') || d.reasons.includes('audit')))
   const decision: Decision = {
     ...signed,
     cause,
@@ -256,7 +256,7 @@ export function route(state: State, policy: Policy, incoming: Incoming, now: num
   // A person must not approve what they cannot see: these fields are masked for them too
   if ((body.options || body.wants !== undefined) && hidden(policy, body.data).length > 0) return { ...decision, suppressed: 'hidden-from-person' }
   const settled = desk && routeAtDesk(state, policy, desk, desks!.register, decision, body, opens, now)
-  if (settled) return opens && candidates(state, policy, settled).length > 0 ? { ...settled, judging: true } : settled
+  if (settled) return settled
 
   const isTask = opens && body.task === true, isHanded = !opens && body.task === true && task !== undefined && isOngoing(state, task) && (person || (!isHolder && openerOf(state, task)?.agent === sender))
   if (body.task && !opens && !isHanded) return { ...decision, suppressed: 'not-the-holder' }
@@ -287,7 +287,7 @@ export function route(state: State, policy: Policy, incoming: Incoming, now: num
   return {
     ...decision, ...opened, deliveries, unknown,
     ...(isHanded ? { handed: named[0]! } : {}), ...(body.done && !opens ? { done: true } : {}), ...(body.pass && isHolder ? { pass: true } : {}),
-    ...(opens && candidates(state, policy, { forum, sender, deliveries, ...opened }).length > 0 ? { judging: true } : {}),
+    ...(opens && !comesLast && candidates(state, policy, { forum, sender, deliveries, ...opened }).length > 0 ? { judging: true } : {}),
     ...(correction ? { missed: { correction, tell } } : {}), ...(deliveries.some(d => isPerson(d.agent)) && body.options ? { options: body.options } : {}),
   }
 }
@@ -297,13 +297,14 @@ export function route(state: State, policy: Policy, incoming: Incoming, now: num
  * author. When its author called somebody by name, only those that wait for the others. What such an agent opens itself is
  * a conclusion about work that is over: it wakes nobody but those it names, or the work would start again.
  * For a task, everyone it could go to, whoever has it now: that one may pass it on.
+ * At a desk, nobody: its keeper gets what is asked there, and its auditor what was settled.
  */
 export function candidates(state: State, policy: Policy, { forum, sender, deliveries, task }: Pick<Decision, 'forum' | 'sender' | 'deliveries' | 'task'>): Agent[] {
   const author = state.agents.get(sender), group = author?.group
-  if (author?.waitsForOthers) return []
-  const called = new Set(task ? [] : deliveries.map(d => d.agent)), isDesk = policy.forums.find(f => f.name === forum)?.desk !== undefined
+  if (author?.waitsForOthers || policy.forums.find(f => f.name === forum)?.desk) return []
+  const called = new Set(task ? [] : deliveries.map(d => d.agent))
   return [...state.agents.values()].filter(a => a.interest && !a.stopped && a.name !== sender && !called.has(a.name)
-    && ((called.size === 0 && !isDesk) || a.waitsForOthers) && !(group && a.group === group) && mayUse(policy, forum, a))
+    && (called.size === 0 || a.waitsForOthers) && !(group && a.group === group) && mayUse(policy, forum, a))
 }
 
 /** Of a group: one that is there, that may still be started this hour, and with the least to do. Then the one that did the least lately. */
@@ -349,7 +350,7 @@ export function nextRelease(state: State, policy: Policy, now: number): Release 
 export const SETTLED_MS = 2000
 
 /**
- * Whether nobody but those that wait for the others has anything left to do about these posts, nor about what was written
+ * Whether nobody but those that wait for the others, or check a desk, has anything left to do about these posts, nor about what was written
  * because of them, in any thread. `but`: a task that does not count, to find out whether its holder is all it waits for.
  */
 export function isOver(state: State, policy: Policy, refs: string[], now: number, but?: Task): boolean {
@@ -361,7 +362,7 @@ export function isOver(state: State, policy: Policy, refs: string[], now: number
     if ((task && task.thread !== but?.thread && isOngoing(state, task)) || (entry && ['open', 'line', 'asked'].includes(entry.status))) return false
     return !state.unjudged.has(ref) && now - (post.receivedAt ?? post.at) > SETTLED_MS && post.deliveries.every(delivery => {
       const agent = state.agents.get(delivery.agent)
-      if (agent && (agent.waitsForOthers || agent.stopped || !mayUse(policy, post.forum, agent))) return true
+      if (agent && (agent.waitsForOthers || delivery.reasons.includes('audit') || agent.stopped || !mayUse(policy, post.forum, agent))) return true
       const outcome = outcomeOf(state, ref, delivery)
       if (outcome === 'held') return delivery.held === 'thread-cap' // that one never goes
       if (['waiting', 'running', 'asked'].includes(outcome)) return false
