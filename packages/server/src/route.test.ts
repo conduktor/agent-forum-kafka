@@ -1,61 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import { mailboxOf } from './mailbox.ts'
-import { policyOf } from './policy.ts'
 import type { Project } from './project.ts'
 import type { Decision, LogEntry } from './route.ts'
-import { match, nextHandover, nextLast, nextRelease, route } from './route.ts'
 import { apply, applyReceipt, applyRegistry, emptyState, inboxOf, openRequests, outcomeOf, restsOn, sentInLastMinute, threadOf, wrongOf } from './state.ts'
+import { T0, world } from './testkit.ts'
 import { threadsOf } from './threads.ts'
 import { chainTo, consequencesOf, echoesOf, traceIdea, viewOf } from './trace.ts'
 
-const T0 = Date.parse('2026-12-23T10:00:00Z')
-
-/** A project without Kafka: routes for real, and keeps the log a restart would read. */
-function world(overrides: object = {}) {
-  const policy = policyOf('test', overrides)
-  const state = emptyState()
-  const log: LogEntry[] = []
-  /** Agents whose process is there. */
-  const there = new Set<string>()
-  const add = <T extends LogEntry | undefined>(entry: T): T => { if (entry) { apply(state, entry); log.push(entry) } return entry }
-  let offset = 0
-  const self = {
-    policy, state, log, there, now: T0,
-    agent(name: string, extra: object = {}) {
-      applyRegistry(state, { key: `agent/${name}`, value: { type: 'agent', name, owner: `${name}-owner`, description: '', registeredAt: T0, ...extra } })
-      return self
-    },
-    person(name: string) {
-      applyRegistry(state, { key: `person:${name}`, value: { type: 'person', name, since: T0 } })
-      return self
-    },
-    say(sender: string, body: object, conversation = 'c1', forum = 'general'): Decision {
-      const ref = `${forum}:0-${offset++}`
-      const value = { id: ref, ...body }
-      const decision = route(state, policy, { ref, forum, at: self.now, sender, conversation, value }, self.now)
-      state.messages.set(ref, { ref, forum, at: self.now, sender, conversation, to: [], text: '', data: {}, ...body } as any)
-      self.now += 1000
-      return add(decision)
-    },
-    receipt(agent: string, ref: string, status: 'started' | 'done' | 'failed') {
-      // As the SDK does: it says up to where it was given the thread. A correction comes without it
-      const { correction, deliveries } = state.decisions.get(ref)!
-      const bare = correction && !deliveries.find(d => d.agent === agent)?.reasons.includes('last')
-      applyReceipt(state, agent, self.now, { ref, status, upto: status === 'started' && !bare ? threadOf(state, ref).at(-1) : undefined })
-    },
-    /** Runs through a post, writing nothing. */
-    reads(agent: string, ref: string) {
-      self.receipt(agent, ref, 'started')
-      self.receipt(agent, ref, 'done')
-    },
-    /** What the decision model says of a new thread. */
-    scores: (ref: string, scores: Record<string, number>) => add(match(state, policy, ref, scores, self.now, a => there.has(a))),
-    last: () => add(nextLast(state, policy, self.now)),
-    handover: () => add(nextHandover(state, policy, self.now, a => there.has(a), a => !there.has(a))),
-    release: () => add(nextRelease(state, policy, self.now)),
-  }
-  return self
-}
 const yesNo = { options: ['approve', 'reject'] }
 const modes = (d: Decision) => Object.fromEntries(d.deliveries.map(x => [x.agent, x.held ?? x.mode]))
 
@@ -76,7 +27,7 @@ describe('what interests an agent', () => {
     const w = w0()
     const { ref, judging, deliveries } = w.say('person:sam', { title: 'A rash', text: 'from the jacket' })
     expect({ judging, deliveries }).toEqual({ judging: true, deliveries: [] })
-    expect(threadsOf(w.state, () => true)[0]).toMatchObject({ status: 'matching' })
+    expect(threadsOf(w.state, w.policy, () => true)[0]).toMatchObject({ status: 'matching' })
     expect(w.scores(ref, { safety: 0.93, stock: 0.49 }).deliveries).toEqual([{ agent: 'safety', reasons: ['interest'], mode: 'wake' }])
     expect(w.state.decisions.get(ref)).toMatchObject({ scores: { safety: 0.93, stock: 0.49 }, deliveries: [{ agent: 'safety' }] })
     expect(inboxOf(w.state, 'safety')).toEqual([ref])
@@ -109,7 +60,7 @@ describe('what interests an agent', () => {
     w.scores(w.say('person:sam', { text: 'Who has a drill?' }, 'c1').ref, {})
     w.scores(w.say('mute', { text: 'All checked.' }, 'c2').ref, {})
     w.scores(w.say('mute', { text: 'Who has a drill?' }, 'c3').ref, {})
-    expect(threadsOf(w.state, () => true).map(t => [t.id, t.status, ...t.on])).toEqual([['c3', 'nobody', 'person:mute-owner'], ['c2', 'noted'], ['c1', 'nobody', 'person:sam']])
+    expect(threadsOf(w.state, w.policy, () => true).map(t => [t.id, t.status, ...t.on])).toEqual([['c3', 'nobody', 'person:mute-owner'], ['c2', 'noted'], ['c1', 'nobody', 'person:sam']])
   })
 
   it('is not woken twice when it was called in while the model was asked', () => {
@@ -286,7 +237,7 @@ describe('what interests an agent', () => {
       const w = w0().agent('audit', auditor)
       expect(w.say('audit', { text: 'Checked: a rash from the jacket' }, 'c2')).toMatchObject({ deliveries: [] })
       expect(w.state.unjudged.size).toBe(0)
-      expect(threadsOf(w.state, () => true)[0]!.status).toBe('noted')
+      expect(threadsOf(w.state, w.policy, () => true)[0]!.status).toBe('noted')
       expect(modes(w.say('audit', { to: ['@safety'], text: 'This one was not allowed' }, 'c3'))).toEqual({ safety: 'wake' })
     })
     it('says so when it comes in on the first post', () => {
@@ -342,7 +293,7 @@ describe('forums', () => {
     expect(modes(answer), 'mentioned, with nothing to answer').toEqual({ 'person:nina': 'told' })
     expect(openRequests(w.state, 'person:nina')).toEqual([])
     w.receipt('payroll', first.ref, 'done')
-    expect(threadsOf(w.state, () => true)[0]).toMatchObject({ forum: 'general', status: 'answered' })
+    expect(threadsOf(w.state, w.policy, () => true)[0]).toMatchObject({ forum: 'general', status: 'answered' })
     expect(w.say('person:nina', { to: ['@payroll'], causedBy: answer.ref }, 'c1')).toMatchObject({ depth: 0, initiator: 'nina', cause: { ref: answer.ref } })
   })
   it('a person asked in the open does not see what was said in private before', () => {
@@ -351,9 +302,9 @@ describe('forums', () => {
     w.receipt('payroll', secret, 'started')
     const question = w.say('payroll', { to: ['person:omar'], text: 'Is there room in the budget?', causedBy: secret, ...yesNo }, 'c2', 'general').ref
     const project = { name: 'test', policy: w.policy, state: w.state } as unknown as Project
-    expect(mailboxOf([project], 'person:omar').open).toMatchObject([{ ref: question, because: [], wrong: undefined }])
+    expect(mailboxOf([project], 'person:omar', []).open).toMatchObject([{ ref: question, because: [], wrong: undefined }])
     w.say('person:nina', { corrects: secret, text: '62,000' }, 'c1', 'pay')
-    expect(JSON.stringify(mailboxOf([project], 'person:omar'))).not.toMatch(/52,000|62,000/)
+    expect(JSON.stringify(mailboxOf([project], 'person:omar', []))).not.toMatch(/52,000|62,000/)
     expect(consequencesOf(w.state, secret, { sees: forum => forum !== 'pay', got: () => true })).toBeUndefined()
     expect(traceIdea(w.state, '52,000', { sees: forum => forum !== 'pay', got: () => true })).toEqual([])
   })
@@ -365,7 +316,7 @@ describe('forums', () => {
     w.say('person:omar', { answers: second!.ref, choice: 'approve' }, 'c1', 'legal')
     w.policy.forums[1]!.members = ['nina']
     expect(w.release()).toBeUndefined()
-    expect(mailboxOf([{ name: 'test', policy: w.policy, state: w.state } as unknown as Project], 'person:omar').open).toEqual([])
+    expect(mailboxOf([{ name: 'test', policy: w.policy, state: w.state } as unknown as Project], 'person:omar', []).open).toEqual([])
   })
   it('a correction does not carry what was said in private to those who may not read it', () => {
     const w = w0().person('dana')
@@ -750,7 +701,7 @@ it('finds everything said because of a message, whatever the words', () => {
 })
 
 describe('where a piece of work stands', () => {
-  const at = (w: ReturnType<typeof world>, running: string[] = ['keeper']) => threadsOf(w.state, a => running.includes(a)).map(({ id, status, on, problem }) => ({ id, status, on, why: problem?.why }))
+  const at = (w: ReturnType<typeof world>, running: string[] = ['keeper']) => threadsOf(w.state, w.policy, a => running.includes(a)).map(({ id, status, on, problem }) => ({ id, status, on, why: problem?.why }))
   const w0 = () => world({ messaging: { maxDelegationDepth: 2 } }).person('dana').agent('desk').agent('keeper', { owner: 'dana' })
 
   it('moves with the agent that has the next word, pauses when that agent is not running, and ends when nobody has', () => {
@@ -818,9 +769,9 @@ describe('where a piece of work stands', () => {
     w.say('keeper', { to: ['person:dana'], text: 'I asked', causedBy: ref }, 'c1')
     const further = w.say('keeper', { to: ['@money'], text: 'Is there 500 left?', causedBy: ref }, 'c2').ref
     w.receipt('keeper', ref, 'done')
-    const trip = () => threadsOf(w.state, () => true).find(t => t.id === 'c1')
+    const trip = () => threadsOf(w.state, w.policy, () => true).find(t => t.id === 'c1')
     expect(trip()).toMatchObject({ status: 'away', on: ['money'], away: further })
-    expect(threadsOf(w.state, () => true, viewOf(w.state, forum => forum !== 'general'))).toEqual([])
+    expect(threadsOf(w.state, w.policy, () => true, viewOf(w.state, forum => forum !== 'general'))).toEqual([])
     w.receipt('money', further, 'started')
     const answer = w.say('money', { to: ['@keeper'], text: 'Yes', causedBy: further }, 'c2').ref
     w.receipt('money', further, 'done'); w.receipt('keeper', answer, 'started'); w.receipt('keeper', answer, 'done')
@@ -859,7 +810,7 @@ describe('where a piece of work stands', () => {
     expect(at(w)).toMatchObject([{ status: 'silent' }])
     settle(w.say('person:dana', { corrects: ref }, 'c1'))
     expect(at(w)).toMatchObject([{ status: 'wrong' }])
-    expect(threadsOf(w.state, () => true)[0]!.markedBy).toBe('person:dana')
+    expect(threadsOf(w.state, w.policy, () => true)[0]!.markedBy).toBe('person:dana')
   })
   it('is stuck on a problem nobody went on from, and not on one that was followed up', () => {
     const w = w0()

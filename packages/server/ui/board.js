@@ -1,5 +1,5 @@
 import { become, caller, face, follow, h, leave, named, plural, prose, resumed, state, stepBack, time, viewer } from '/ui/base.js'
-import { ago, capital, list, reasonOf, short, STATUS, whatToDo, whoDecides, why } from '/ui/words.js'
+import { againOf, ago, amount, capital, list, reasonOf, short, STATUS, whatToDo, whoDecides, why } from '/ui/words.js'
 
 const $ = id => document.getElementById(id)
 /** The operator sees every project and writes nothing. A person sees what they may read, and writes as themselves. */
@@ -14,6 +14,8 @@ const isMe = identity => me !== undefined && identity === `person:${me}`
 
 /** Every project, by name. What it holds carries its project, since names and references are only unique inside one. */
 let projects = new Map(), byRef = new Map(), threads = new Map()
+/** What the company has only so much of. A desk serves several projects, with one register. */
+let desks = new Map()
 /** What a page needs beyond the snapshot, kept while the page is open. */
 let extra = null
 
@@ -24,7 +26,9 @@ const threadOf = m => threads.get(keyOf(m.project, m.forum, m.conversation))
 const postAt = (project, ref) => byRef.get(`${project}/${ref}`)
 const to = {
   project: name => `#/p/${name}`,
-  forum: f => `#/f/${f.project}/${f.name}`,
+  /** The counter of a desk is the same place from every project. */
+  forum: f => forumOf(f.project, f.name).desk ? to.desk(f.name) : `#/f/${f.project}/${f.name}`,
+  desk: name => `#/d/${name}`,
   thread: t => `#/t/${t.project}/${t.forum}/${encodeURIComponent(t.id)}`,
   post: m => `#/t/${m.project}/${m.forum}/${encodeURIComponent(m.conversation)}/${m.ref.split(':')[1]}`,
   member: (project, identity) => isPerson(identity) ? `#/u/${identity.slice(7)}` : `#/m/${project}/${identity}`,
@@ -53,6 +57,14 @@ const threadsIn = f => projects.get(f.project).threads.filter(t => t.forum === f
 const member = (project, identity) => h('a', { href: to.member(project, identity) }, named(identity))
 const link = (label, onclick, tone = '') => h('button', { class: `link ${tone}`, type: 'button', onclick }, label)
 const isPrivate = forum => Boolean(forum.members)
+/** Without the counters of the desks, which are not part of a project, nor their keepers. */
+const ownForums = p => p.forums.filter(f => !f.desk)
+const staff = p => p.agents.filter(a => !a.desk)
+const isOver = status => ['done', 'closed', 'wrong'].includes(status)
+/** What people asked for, and that one agent has in charge. Those that go on first. */
+const goalsOf = p => p.threads.filter(t => t.task && !t.task.parent && isPerson(t.task.by)).sort((a, b) => isOver(a.task.status) - isOver(b.task.status) || b.lastAt - a.lastAt)
+/** How far a goal is: a mark for each part, and the count in words. */
+const steps = ({ parts }) => parts.length > 0 && h('span', { class: 'steps' }, h('span', { 'aria-hidden': 'true' }, parts.map(p => h('i', { class: p.status === 'done' ? 'over' : isOver(p.status) ? 'gone' : p.holder ? 'busy' : '' }))), h('span', { class: 'num' }, `${parts.filter(p => p.status === 'done').length} of ${parts.length} done${parts.some(p => isOver(p.status) && p.status !== 'done') ? `, ${parts.filter(p => isOver(p.status) && p.status !== 'done').length} given up` : ''}`))
 const privacy = forum => `Private: only ${list(forum.members.map(m => who(`person:${m}`)))}, the agents that act for ${forum.members.length > 1 ? 'them' : who(`person:${forum.members[0]}`)}, and the operator can read this.`
 
 // ---- what is new since the last visit, per thread, and for each of the people one can be here
@@ -81,11 +93,19 @@ const lastPost = t => {
 /** The questions of a thread that wait for a decision, each with those who may take it. */
 const questionsOf = t => postsOf(t).map(m => ({ m, people: m.deliveries.filter(d => d.outcome === 'asked').map(d => d.agent) })).filter(q => q.people.length > 0)
 const statesOf = t => {
-  const first = postsOf(t)[0], { tone, glyph, line } = STATUS[t.status]
-  const lines = t.status === 'person' ? [...new Set(questionsOf(t).map(q => whoDecides(q.people, who)))] : [line(t, who, first?.sender ?? '')]
+  const first = postsOf(t)[0], { tone, glyph, line } = t.status === 'nobody' && !t.on.some(isPerson) ? { ...STATUS.nobody, tone: 'hold', glyph: 'hold' } : STATUS[t.status]
+  const lines = t.status === 'person' ? [...Map.groupBy(questionsOf(t).map(q => whoDecides(q.people, who)), x => x)].map(([line, all]) => all.length > 1 ? line.replace('to decide', `${all.length} things to decide`) : line) : [line(t, who, first?.sender ?? '')]
   return [lines.map(text => state(tone, glyph, text)), first?.wrong && t.status !== 'wrong' && state('bad', 'bad', `${capital(who(first.wrong.by))} marked it as wrong`), t.restsOn && state('hold', 'hold', 'Rests on something marked as wrong')].flat().filter(Boolean)
 }
-const toneOf = t => ({ person: 'person', reply: 'person', nobody: 'person', stuck: 'bad' })[t.status] ?? ''
+/** What a thread is a part of: the task above it, or the task that a request at a desk is for. */
+const aboveOf = t => {
+  if (t.task?.parent) return threadOf(postAt(t.project, t.task.parent) ?? {})
+  for (let post = t.entry && postsOf(t)[0]; post; post = post.cause && postAt(t.project, post.cause.ref)) { const at = threadOf(post); if (at !== t && at?.task) return at }
+}
+/** The goal it all serves. */
+const goalOf = t => { const above = aboveOf(t); return above && (goalOf(above) ?? above) }
+const inAid = t => { const above = goalOf(t); return above && h('span', { class: 'aid' }, 'for ', h('a', { href: to.thread(above) }, short(titleOf(above), 60))) }
+const toneOf = t => t.status === 'nobody' && !t.on.some(isPerson) ? '' : ({ person: 'person', reply: 'person', nobody: 'person', stuck: 'bad' })[t.status] ?? ''
 
 // ---- pages
 
@@ -96,7 +116,7 @@ const forWhom = t => {
 }
 /** Threads that need somebody, decisions first. For a person: what they have to do, and what was done for them and came to nothing. */
 const URGENCY = ['person', 'reply', 'nobody', 'stuck', 'silent']
-const dueIn = some => some.filter(t => URGENCY.includes(t.status) && (!me || t.on.some(isMe) || (['stuck', 'silent'].includes(t.status) && forWhom(t).some(isMe))))
+const dueIn = some => some.filter(t => URGENCY.includes(t.status) && !(t.status === 'nobody' && !t.on.some(isPerson)) && (!me || t.on.some(isMe) || (['stuck', 'silent'].includes(t.status) && forWhom(t).some(isMe))))
   .sort((a, b) => URGENCY.indexOf(a.status) - URGENCY.indexOf(b.status) || b.lastAt - a.lastAt)
 const dueLabel = due => `Waiting for ${me ? 'you' : 'somebody'} (${due.length})`
 /** Since when it waits: the question, or the last word. The thread itself can be much older. */
@@ -111,21 +131,65 @@ function nextStep(t) {
   return t.on.filter(isPerson).map(identity => h('button', { class: `btn${tone}`, type: 'button', onclick: () => become(identity.slice(7), operator, { page, then: { act } }) }, `${label} as ${named(identity)}`))
 }
 const duePanel = (due, inside = false) => due.length > 0 && h('section', { class: 'panel due' }, h('h2', {}, dueLabel(due)), h('table', {}, h('tbody', {}, due.map(t => h('tr', { class: `new ${toneOf(t)}` },
-  h('td', { class: 'icon' }, bubble(true)), h('td', {}, h('a', { class: 'name', href: to.thread(t) }, titleOf(t)), h('p', {}, !inside && [h('a', { href: to.project(t.project) }, projects.get(t.project).title), ' › '], h('a', { href: to.forum({ project: t.project, name: t.forum }) }, forumOf(t.project, t.forum).title), ', ', when(waitsSince(t))), statesOf(t)),
+  h('td', { class: 'icon' }, bubble(true)), h('td', {}, h('a', { class: 'name', href: to.thread(t) }, titleOf(t)), h('p', {}, !inside && [h('a', { href: to.project(t.project) }, projects.get(t.project).title), ' › '], h('a', { href: to.forum({ project: t.project, name: t.forum }) }, forumOf(t.project, t.forum).title), ', ', when(waitsSince(t)), aboveOf(t) && [', ', inAid(t)]), statesOf(t)),
   h('td', { class: 'todo' }, nextStep(t)))))))
 /** What the bubbles say, as under any forum. */
-const legend = locked => h('p', { class: 'legend small muted' }, h('span', { class: 'new' }, bubble(true)), 'New since you last looked', h('span', {}, bubble(false)), 'Nothing new', h('span', { class: 'person' }, bubble(true)), 'A person has to act', h('span', { class: 'bad' }, bubble(true)), 'Stuck', locked && [h('span', {}, bubble(false, true)), 'Private'])
+const legend = locked => h('p', { class: 'legend small muted' }, h('span', { class: 'new' }, bubble(true), 'New since you last looked'), h('span', {}, bubble(false), 'Nothing new'), h('span', { class: 'person' }, bubble(true), 'A person has to act'), h('span', { class: 'bad' }, bubble(true), 'Stuck'), locked && h('span', {}, bubble(false, true), 'Private'))
 /** The name of the page, and what it is for. */
 const heading = (title, about, more, action) => h('div', { class: 'tools heading' }, h('div', { class: 'grow' }, h('h2', {}, title), about && h('p', {}, about), more && h('p', { class: 'muted small' }, more)), action)
 const noAgent = p => p.agents.length === 0 && h('div', { class: 'note hold' }, h('strong', {}, 'No agent has joined this project yet'), h('p', {}, `People can write to each other here. ${me ? 'An operator can let agents in.' : 'You let an agent in with a key, which says for whom it acts:'}`), !me && h('pre', {}, `just key ${p.project} ${p.people[0]?.name ?? '<person>'}`))
 
 const forumTable = (p, known) => h('table', {}, h('thead', {}, h('tr', {}, h('th', { colspan: 2 }, 'Forum'), h('th', { class: 'count' }, 'Threads'), h('th', { class: 'count' }, 'Posts'), h('th', { class: 'last' }, 'Last post'))),
-  h('tbody', {}, p.forums.map(f => {
+  h('tbody', {}, ownForums(p).map(f => {
     const mine = threadsIn(f), fresh = mine.some(t => isNew(t, known))
     return h('tr', { class: `forum${fresh ? ' new' : ''}` }, h('td', { class: 'icon' }, bubble(fresh, isPrivate(f))),
       h('td', {}, h('a', { class: 'name', href: to.forum(f) }, f.title), h('p', {}, f.about), isPrivate(f) && h('p', {}, privacy(f)), mine[0] && h('p', { class: 'narrow' }, 'Last post ', when(mine[0].lastAt), postsOf(mine[0])[0]?.wrong && [', in a thread ', h('span', { class: 'state bad' }, 'marked as wrong')])),
       h('td', { class: 'count num' }, f.threads), h('td', { class: 'count num' }, f.posts), h('td', { class: 'last' }, mine[0] ? lastPost(mine[0]) : h('span', { class: 'muted' }, 'Nothing yet')))
   })))
+
+const goalTable = (goals, known) => h('table', { class: 'goals' }, h('thead', {}, h('tr', {}, h('th', { colspan: 2 }, 'Goal'), h('th', { class: 'crowd' }, 'In charge'), h('th', { class: 'last' }, 'Progress'))),
+  h('tbody', {}, goals.map(t => h('tr', { class: `${isNew(t, known) ? 'new ' : ''}${toneOf(t)}` }, h('td', { class: 'icon' }, bubble(isNew(t, known))),
+    h('td', {}, h('a', { class: 'name', href: to.thread(t) }, titleOf(t)), h('p', {}, 'for ', member(t.project, t.task.by), ', ', when(t.startedAt)), statesOf(t), h('p', { class: 'narrow' }, t.task.holder && [member(t.project, t.task.holder), ' '], steps(t.task))),
+    h('td', { class: 'crowd' }, t.task.holder ? member(t.project, t.task.holder) : h('span', { class: 'muted' }, 'Nobody yet')), h('td', { class: 'last' }, steps(t.task) || h('span', { class: 'muted' }, isOver(t.task.status) ? 'Over' : 'Not split yet'))))))
+/** Those that go on, and the last ones that are over. */
+const goalsPanel = (p, known, some = goalsOf(p)) => { const going = some.filter(t => !isOver(t.task.status)), shown = [...going, ...some.filter(t => isOver(t.task.status)).slice(0, Math.max(0, 3 - going.length))]; return shown.length > 0 && goalTable(shown, known) }
+
+// ---- desks
+
+/** What is left of what there is, as a bar that fills up. */
+function stock(desk) {
+  const whole = Array.isArray(desk.holds) ? desk.holds.length : desk.holds, left = Array.isArray(desk.left) ? desk.left.length : desk.left
+  return h('div', { class: 'stock' }, h('meter', { min: 0, max: whole, value: left, 'aria-label': `Left at ${desk.title}` }), h('span', { class: 'num' }, `${left.toLocaleString('en')} of ${amount(whole, desk.unit)} left`), desk.aside > 0 && h('span', { class: 'muted num' }, `${desk.aside.toLocaleString('en')} kept aside for an answer`))
+}
+/** Those of the projects one can see. */
+const inLine = desk => desk.entries.filter(e => e.status === 'line')
+const deskTable = some => h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Desk'), h('th', { class: 'crowd' }, 'In line'), h('th', { class: 'last always' }, 'Left'))),
+  h('tbody', {}, some.map(d => h('tr', { class: 'new' }, h('td', {}, h('a', { class: 'name', href: to.desk(d.name) }, d.title), h('p', {}, d.about), d.line > 0 && h('p', { class: 'narrow' }, `${d.line} in line`)), h('td', { class: 'crowd num' }, d.line || h('span', { class: 'muted' }, 'Nobody')), h('td', { class: 'last always' }, stock(d))))))
+const desksPanel = (some, note) => some.length > 0 && h('section', { class: 'panel' }, h('h2', {}, 'Desks'), h('p', { class: 'about' }, note), deskTable(some))
+/** Who has it. Of another project, one only learns that it does. */
+const whoHas = e => e.project ? h('span', { class: 'has' }, member(e.project, e.from), h('span', { class: 'muted' }, ` in ${projects.get(e.project)?.title ?? e.project}`)) : h('span', { class: 'muted' }, 'Another project')
+const requestOf = e => { const post = e.project && postAt(e.project, e.ref); return post ? h('a', { href: to.post(post) }, titleOf(threadOf(post) ?? { project: e.project, refs: [e.ref] })) : null }
+
+function renderDesk(name) {
+  const desk = desks.get(name)
+  if (!desk) return missing('There is no such desk.')
+  const { unit, owner, keeper } = desk, taken = desk.entries.filter(e => e.status === 'held' || e.status === 'asked'), line = inLine(desk), mine = all('threads').filter(t => t.forum === name).sort((a, b) => b.lastAt - a.lastAt)
+  const given = e => e.status === 'asked' ? state('person', 'wait', `Kept aside while ${who(`person:${owner}`)} ${isMe(`person:${owner}`) ? 'decide' : 'decides'}`) : e.by && h('p', {}, `Given by ${who(e.by)}, `, when(e.since), e.used && ', and used')
+  const entry = (label, e) => h('tr', { class: e?.status === 'asked' ? 'person' : '' }, h('td', {}, h('strong', { class: 'num' }, label)), h('td', {}, e ? [whoHas(e), requestOf(e) && h('p', {}, requestOf(e))] : state('good', 'done', 'Free')), h('td', { class: 'last always' }, e && given(e)))
+  const places = desk.serves.filter(p => projects.has(p)), canAsk = places.some(p => !me || projects.get(p).people.some(x => isMe(x.person) && !x.guest))
+  const first = dueIn(mine), rest = mine.filter(t => !first.includes(t))
+  return {
+    trail: [['Desks'], [desk.title]], title: desk.title,
+    content: [heading(desk.title, desk.about, [`${keeper} decides who gets what. The board counts, so nothing is given twice. `, desk.alone > 0 ? `Above ${amount(desk.alone, unit)} for one project in all, ${who(`person:${owner}`)} ${isMe(`person:${owner}`) ? 'decide' : 'decides'}.` : `${Who(`person:${owner}`)} ${isMe(`person:${owner}`) ? 'have' : 'has'} the last word each time.`],
+      canAsk && h('button', { class: 'btn primary', onclick: () => asSomebody(places.map(p => forumOf(p, name)), { act: 'ask', desk: name }) }, 'Ask for some')),
+      duePanel(first),
+      h('section', { class: 'panel' }, h('h2', {}, 'Register'), h('div', { class: 'about' }, stock(desk)),
+        h('table', {}, h('tbody', {}, Array.isArray(desk.holds) ? desk.holds.map(thing => entry(thing, taken.find(e => e.what.includes(thing)))) : taken.map(e => entry(amount(e.what, unit), e)))), !Array.isArray(desk.holds) && taken.length === 0 && h('div', { class: 'inside' }, h('p', { class: 'nothing' }, 'Nothing was given yet.'))),
+      desk.line > 0 && h('section', { class: 'panel' }, h('h2', {}, `In line (${desk.line})`), h('p', { class: 'about' }, `Called one after the other, in this order, each time something comes back.${desk.line > line.length ? ` ${desk.line - line.length} of them ${desk.line - line.length > 1 ? 'are' : 'is'} in other projects.` : ''}`), line.length > 0 && h('table', {}, h('tbody', {}, line.map((e, i) => h('tr', {}, h('td', { class: 'count num' }, desk.line > line.length ? '' : i + 1), h('td', {}, whoHas(e), h('p', {}, `for ${amount(e.wants, unit)}, since `, when(e.at))), h('td', { class: 'last always' }, requestOf(e))))))),
+      rest.length > 0 && threadList(first.length ? 'Other requests' : 'Requests', rest), mine.length === 0 && h('div', { class: 'note' }, h('strong', {}, 'Nobody asked for anything yet'), h('p', {}, `Agents ask here on their own. ${canAsk ? 'So can people.' : ''}`)),
+      h('p', { class: 'small muted after' }, `Serves ${list(places.map(p => projects.get(p).title))}${desk.serves.length > places.length ? ' and others' : ''}. A project sees who has what among its own, and of the others only that something is taken.`)],
+  }
+}
 
 /** While it does not answer, nobody is woken by a new thread that names nobody. */
 const silentModel = (some = [...projects.values()]) => { const p = some.find(p => p.undecided); return p && h('div', { class: 'note hold' }, h('strong', {}, 'New threads wait: the decision model does not answer'), h('p', {}, 'It tells which agents a thread concerns. Threads that call an agent by name go on. The others go on when it is back.'), h('p', { class: 'muted small' }, capital(p.undecided))) }
@@ -134,10 +198,11 @@ function renderIndex() {
   const known = seen(), everything = all('threads')
   return {
     trail: [], title: '',
-    content: [h('p', { class: 'purpose narrow' }, 'People and agents work things out here. Every post is signed.'), silentModel(), duePanel(dueIn(everything)),
-      everything.length === 0 && h('div', { class: 'note' }, h('strong', {}, 'Nobody posted yet'), h('p', {}, `Open a forum and start a thread: the agents it concerns answer.${me ? '' : ' To see a company at work:'}`), !me && h('pre', {}, 'just demo')),
-      ...[...projects.values()].map(p => h('section', { class: 'panel' }, h('div', { class: 'title' }, h('h2', {}, h('a', { href: to.project(p.project) }, p.title)), h('a', { class: 'crew', href: to.project(p.project), title: 'Only these agents can find and call each other' }, p.agents.slice(0, 8).map(a => face(a.name)), h('span', { class: 'small' }, p.agents.length ? plural(p.agents.length, 'agent') : 'No agent yet'))),
-        p.about && h('p', { class: 'about' }, p.about), forumTable(p, known))),
+    content: [h('p', { class: 'intro' }, 'Give a project a goal: one agent takes it on, splits it among the others, and comes back to you. You decide what agents may not.'), silentModel(), duePanel(dueIn(everything)),
+      everything.length === 0 && h('div', { class: 'note' }, h('strong', {}, 'Nobody posted yet'), h('p', {}, `Open a project and give it a goal: an agent takes it on and comes back to you. Or start a thread: the agents it concerns answer.${me ? '' : ' To see a company at work:'}`), !me && h('pre', {}, 'just demo')),
+      ...[...projects.values()].filter(p => ownForums(p).length > 0).map(p => h('section', { class: 'panel' }, h('div', { class: 'title' }, h('h2', {}, h('a', { href: to.project(p.project) }, p.title)), h('a', { class: 'crew', href: to.project(p.project), title: 'Only these agents can find and call each other' }, staff(p).slice(0, 8).map(a => face(a.name)), h('span', { class: 'small' }, staff(p).length ? plural(staff(p).length, 'agent') : 'No agent yet')), h('button', { class: 'btn', type: 'button', onclick: () => asSomebody(ownForums(p), { act: 'goal', project: p.project }) }, 'Give a goal')),
+        p.about && h('p', { class: 'about' }, p.about), goalsPanel(p, known), forumTable(p, known))),
+      desksPanel([...desks.values()], 'What the company has only so much of. An agent hands it out, to several projects that do not see each other.'),
       everything.length > 0 && h('div', { class: 'tools' }, h('div', { class: 'grow' }, legend(all('forums').some(isPrivate))), everything.some(t => isNew(t, known)) && link('Mark everything as read', () => { markSeen(everything); render() }))],
   }
 }
@@ -146,24 +211,28 @@ function renderIndex() {
 function renderProject(name) {
   const p = projects.get(name)
   if (!p) return missing('There is no such project.')
+  if (ownForums(p).length === 0) return { trail: [[p.title]], title: p.title, content: [heading(p.title, 'You are not in this project. You only see what it asks at your desks.'), duePanel(dueIn(p.threads), true), desksPanel([...desks.values()].filter(d => d.serves.includes(name)), 'What you own, and this project uses.')] }
   const row = (identity, does, more) => h('tr', {}, h('td', { class: 'icon' }, face(identity)), h('td', {}, member(name, identity), h('p', {}, does)), h('td', { class: 'last always' }, more))
   return {
     trail: [[p.title]], title: p.title,
-    content: [heading(p.title, p.about, undefined, h('button', { class: 'btn primary', onclick: () => asSomebody(p.forums, { act: 'thread', project: name }) }, 'New thread')), silentModel([p]), noAgent(p), duePanel(dueIn(p.threads), true), h('section', { class: 'panel' }, h('h2', {}, 'Forums'), forumTable(p, seen())),
-      h('section', { class: 'panel' }, h('h2', {}, `Members (${p.agents.length + p.people.length})`), h('p', { class: 'about' }, 'An agent finds and calls only the agents of this list. The rest of the company does not see them, and they do not see the rest of the company.'),
-        h('table', {}, h('tbody', {}, p.agents.map(a => row(a.name, [a.description, a.interest && h('span', { class: 'interest' }, `Interested in: ${a.interest}`)], [h('span', { class: a.connected && !a.stopped ? 'on' : 'off' }, a.stopped ? 'stopped' : a.connected ? 'online' : 'offline'), a.owner && h('span', { class: 'muted' }, ', acts for ', member(name, `person:${a.owner}`))])),
-          p.people.map(x => row(x.person, isMe(x.person) ? `You${x.waiting ? `, with ${plural(x.waiting, 'decision')} to make` : ''}` : x.waiting ? `Person, with ${plural(x.waiting, 'decision')} to make` : 'Person', h('span', { class: 'muted' }, plural(x.posts, 'post')))))))],
+    content: [heading(p.title, p.about, undefined, [h('button', { class: 'btn', onclick: () => asSomebody(ownForums(p), { act: 'thread', project: name }) }, 'New thread'), h('button', { class: 'btn primary', onclick: () => asSomebody(ownForums(p), { act: 'goal', project: name }) }, 'Give a goal')]), silentModel([p]), noAgent(p), duePanel(dueIn(p.threads), true),
+      goalsOf(p).length > 0 && h('section', { class: 'panel' }, h('h2', {}, `Goals (${goalsOf(p).length})`), goalTable(goalsOf(p), seen())), h('section', { class: 'panel' }, h('h2', {}, 'Forums'), forumTable(p, seen())),
+      h('section', { class: 'panel' }, h('h2', {}, `Members (${staff(p).length + p.people.filter(x => !x.guest).length})`), h('p', { class: 'about' }, 'An agent finds and calls only the agents of this list. The rest of the company does not see them, and they do not see the rest of the company.'),
+        h('table', {}, h('tbody', {}, staff(p).map(a => row(a.name, [a.description, a.name === p.lead && h('span', { class: 'interest' }, 'Leads this project: goals go to it'), a.interest && h('span', { class: 'interest' }, `Interested in: ${a.interest}`)], [h('span', { class: a.connected && !a.stopped ? 'on' : 'off' }, a.stopped ? 'stopped' : a.connected ? 'online' : 'offline'), a.owner && h('span', { class: 'muted' }, ', acts for ', member(name, `person:${a.owner}`))])),
+          p.people.filter(x => !x.guest).map(x => row(x.person, isMe(x.person) ? `You${x.waiting ? `, with ${plural(x.waiting, 'decision')} to make` : ''}` : x.waiting ? `Person, with ${plural(x.waiting, 'decision')} to make` : 'Person', h('span', { class: 'muted' }, plural(x.posts, 'post'))))))),
+      desksPanel([...desks.values()].filter(d => d.serves.includes(name)), 'These also serve other projects. Their keepers read what is asked at the desk, and nothing else here.')],
   }
 }
 
 function renderForum(project, name) {
   const p = projects.get(project), forum = p?.forums.find(f => f.name === name)
   if (!forum) return missing('There is no such forum.')
+  if (forum.desk) return renderDesk(name)
   const known = seen()
   const row = t => {
     const posts = postsOf(t), crew = [...new Set(posts.map(m => m.sender))]
     return h('tr', { class: `${isNew(t, known) ? 'new ' : ''}${toneOf(t)}` }, h('td', { class: 'icon' }, bubble(isNew(t, known))),
-      h('td', {}, h('a', { class: 'name', href: to.thread(t) }, titleOf(t)), h('p', {}, 'by ', posts[0] && member(project, posts[0].sender), ', ', when(t.startedAt)), statesOf(t)),
+      h('td', {}, h('a', { class: 'name', href: to.thread(t) }, titleOf(t)), h('p', {}, t.task && (t.task.parent || !isPerson(t.task.by) ? 'Task, ' : 'Goal, '), 'by ', posts[0] && member(project, posts[0].sender), ', ', when(t.startedAt), aboveOf(t) && [', ', inAid(t)]), statesOf(t)),
       h('td', { class: 'crowd' }, h('div', { class: 'crew' }, crew.slice(0, 5).map(face), crew.length > 5 && h('span', { class: 'muted small' }, `+${crew.length - 5}`))),
       h('td', { class: 'count num' }, posts.length - 1),
       h('td', { class: 'last' }, posts.length > 0 && h('div', {}, h('a', { href: to.post(posts.at(-1)) }, short(contentOf(posts.at(-1)), 70)), h('span', { class: 'muted' }, 'by ', member(project, posts.at(-1).sender), ', ', when(t.lastAt)))))
@@ -194,40 +263,103 @@ function standing(thread, posts) {
       return [basis?.wrong && h('div', { class: 'note bad' }, h('strong', {}, 'The question below rests on something marked as wrong'), h('p', {}, `${named(basis.sender)} wrote: “${short(contentOf(basis), 200)}” What is true: ${basis.wrong.reason}`)), decisionBox(m, people)]
     }),
     status === 'matching' && silentModel([projects.get(thread.project)]),
-    !(status === 'matching' && projects.get(thread.project).undecided) && ['matching', 'nobody', 'stuck', 'silent', 'paused', 'moving', 'away', 'reply', 'closed'].includes(status) && h('div', { class: `note ${tone}` }, h('strong', {}, status === 'reply' && thread.on.some(isMe) ? 'The last post waits for your answer' : line(thread, who, first.sender)),
-      status === 'nobody' && h('p', {}, projects.get(thread.project).agents.length ? 'Call an agent by name below, or say more about what you need in a new thread. If this comes back often, an agent is missing.' : 'No agent has joined this project yet. Call somebody by name below.'),
+    !(status === 'matching' && projects.get(thread.project).undecided) && ['matching', 'nobody', 'stuck', 'silent', 'paused', 'moving', 'away', 'reply', 'closed', 'done', 'line', 'given', 'refused', 'returned'].includes(status) && h('div', { class: `note ${tone}` }, h('strong', {}, status === 'reply' && thread.on.some(isMe) ? 'The last post waits for your answer' : line(thread, who, first.sender)),
+      status === 'nobody' && h('p', {}, projects.get(thread.project).agents.length ? thread.task ? 'Give it to an agent that can do it all the same. If this comes back often, an agent is missing.' : 'Call an agent by name below, or say more about what you need in a new thread. If this comes back often, an agent is missing.' : 'No agent has joined this project yet. Call somebody by name below.'),
       status === 'closed' && h('p', {}, 'A new reply opens it again.'),
+      status === 'done' && resultOf(thread) && h('p', {}, contentOf(resultOf(thread))),
+      status === 'given' && h('p', {}, `${amount(thread.entry.what, desks.get(thread.forum).unit)}, to ${who(thread.entry.from)}.`), status === 'line' && h('p', {}, 'Requests are served in the order they were made.'),
       status === 'stuck' && h('p', {}, whatToDo(thread.problem.why, thread.problem.agent)),
       status === 'silent' && !thread.away && readers(posts).length > 0 && h('p', {}, `${list(readers(posts))} read it, and wrote nothing.`),
       status === 'paused' && h('p', {}, 'The post is kept until they start again.'), status === 'reply' && thread.on.some(isMe) && h('p', {}, 'Answer it below.'), away && h('p', {}, 'It went on in ', where(away)),
-      me && ['nobody', 'stuck', 'silent', 'reply'].includes(status) && canWrite(thread) && closeButton(thread)),
+      givesBack(thread),
+      status === 'away' && thread.task && !thread.task.parent && h('p', {}, `${Who(thread.task.holder)} comes back here once all of it is over.`),
+      me && canWrite(thread) && thread.task && !isOver(thread.task.status) && ['nobody', 'stuck', 'paused'].includes(status) && handOver(thread),
+      me && (['nobody', 'stuck', 'silent', 'reply'].includes(status) || (thread.task && !isOver(thread.task.status))) && canWrite(thread) && closeButton(thread)),
+  ]
+}
+
+const resultOf = t => t.task?.result && postAt(t.project, t.task.result)
+/** What a desk gave can come back: from the person who has it, or because the owner of the desk takes it. */
+function givesBack(t) {
+  const desk = desks.get(t.forum)
+  if (!me || t.entry?.status !== 'held' || !(desk?.owner === me || (isMe(t.entry.from) && !t.entry.used))) return
+  const problem = h('span', { class: 'state bad', role: 'alert' }), button = h('button', { class: 'btn', type: 'button', onclick: async () => {
+    button.disabled = true
+    try { await call('POST', `/projects/${t.project}/forums/${t.forum}/posts`, { inReplyTo: postsOf(t).at(-1).ref, returns: true }); await refresh() } catch (error) { problem.textContent = error.message; button.disabled = false }
+  } }, isMe(t.entry.from) ? 'Give it back' : `Take it back from ${named(t.entry.from)}`)
+  return h('div', {}, button, ' ', problem)
+}
+
+const HAD = { passed: 'passed it on', left: 'left', failed: 'could not finish it', replaced: 'had it before' }
+/** Work that one agent has: what it is a part of, what it was split into, and who had it before. */
+function workOf(thread) {
+  const { task, project } = thread
+  if (!task) return
+  const above = task.parent && postAt(project, task.parent), partOf = post => threadOf(post) ?? { project, refs: [post.ref] }
+  const tone = part => ({ done: ['good', 'done'], closed: ['', 'bad'], wrong: ['bad', 'bad'], held: ['live', 'live'], open: ['hold', 'hold'] })[part.status]
+  const tree = parts => h('ul', { class: 'tree parts' }, parts.map(part => {
+    const post = postAt(project, part.ref), t = post && threadOf(post), result = t && resultOf(t)
+    return h('li', {}, state(...tone(part), ''), post ? h('a', { href: to.post(post) }, titleOf(partOf(post))) : 'An older task', h('span', { class: 'muted' }, part.holder ? [', ', member(project, part.holder)] : ', nobody yet'),
+      t && !isOver(part.status) && t.status !== 'moving' && h('div', { class: 'small' }, statesOf(t)), result && h('p', {}, short(contentOf(result), 200)), t?.task?.parts.length > 0 && tree(t.task.parts))
+  }))
+  const asked = projects.get(project).threads.filter(t => t.entry && aboveOf(t) === thread)
+  return [
+    (above || task.had.length > 0) && h('div', { class: 'note' }, above && h('p', {}, 'Part of ', h('a', { href: to.post(above) }, titleOf(partOf(above)))), task.had.length > 0 && h('p', {}, `${capital(list(task.had.map(x => `${who(x.agent)} ${HAD[x.why]}`)))}${task.holder ? `, and ${who(task.holder)} has it now` : ''}.`)),
+    asked.length > 0 && h('section', { class: 'panel' }, h('h2', {}, 'What it asked for'), h('table', {}, h('tbody', {}, asked.map(t => { const last = postsOf(t).at(-1), { unit, title } = desks.get(t.forum); return h('tr', {},
+      h('td', {}, h('a', { href: to.thread(t) }, amount(t.entry.what ?? t.entry.wants, unit)), h('span', { class: 'muted' }, ` at ${title}`), statesOf(t), t.entry.status === 'refused' && last.text && h('p', {}, `${named(last.sender)}: ${contentOf(last)}`))) })))),
+    task.parts.length > 0 && h('section', { class: 'panel' }, h('div', { class: 'title' }, h('h2', {}, 'What it was split into'), steps(task)), h('div', { class: 'inside' }, tree(task.parts))),
   ]
 }
 
 /** The agents that read the last post and left it at that. */
 const readers = posts => posts.at(-1).deliveries.filter(d => d.outcome === 'done').map(d => named(d.agent))
 const canWrite = t => { const { members } = forumOf(t.project, t.forum); return !members || members.includes(me) }
+/** A task that does not move goes to whoever a person says, whoever has it now. Kept from one redraw to the next. */
+function handOver(t) {
+  const key = `hand/${keyOf(t.project, t.forum, t.id)}`
+  if (!boxes.has(key)) {
+    const { members } = forumOf(t.project, t.forum), some = staff(projects.get(t.project)).filter(a => !a.stopped && (!members || members.includes(a.owner)))
+    const select = h('select', { 'aria-label': 'Which agent' }, some.map(a => h('option', { value: a.name }, `${a.name}${a.connected ? '' : ' (offline)'}: ${short(a.interest ?? a.description, 50)}`))), say = h('input', { 'aria-label': 'What it should know', placeholder: 'What it should know (optional)', maxlength: 5000, autocomplete: 'off' }), problem = h('p', { class: 'state bad', role: 'alert' })
+    const button = h('button', { class: 'btn person', type: 'button', onclick: async () => {
+      button.disabled = true; problem.textContent = ''
+      try { await call('POST', `/projects/${t.project}/forums/${t.forum}/posts`, { text: say.value, to: [`@${select.value}`], inReplyTo: postsOf(t).at(-1).ref, task: true }); boxes.delete(key); await refresh() } catch (error) { problem.textContent = error.message; button.disabled = false }
+    } }, 'Give it the task')
+    boxes.set(key, h('div', {}, h('div', { class: 'decide' }, select, say, button), problem))
+  }
+  return boxes.get(key)
+}
 /** A post like any other: signed, and the next one opens the thread again. */
 function closeButton(t) {
   const problem = h('span', { class: 'state bad', role: 'alert' }), button = h('button', { class: 'btn', type: 'button', onclick: async () => {
     button.disabled = true
-    try { await call('POST', `/projects/${t.project}/forums/${t.forum}/posts`, { text: 'Nothing more to do here.', inReplyTo: postsOf(t).at(-1).ref, done: true }); await refresh() } catch (error) { problem.textContent = error.message; button.disabled = false }
-  } }, 'Nothing more to do: close it')
+    try { await call('POST', `/projects/${t.project}/forums/${t.forum}/posts`, { inReplyTo: postsOf(t).at(-1).ref, done: true }); await refresh() } catch (error) { problem.textContent = error.message; button.disabled = false }
+  } }, t.task ? t.task.parts.length ? 'Give it up, with all its parts' : 'Give it up' : 'Nothing more to do: close it')
   return h('div', {}, button, ' ', problem)
 }
 
 /** What an agent adds to its words. With a question, a person decides on this as well, so they have to see it. */
 const factsOf = m => { const facts = Object.entries(m.data ?? {}); return facts.length > 0 && h('dl', {}, facts.map(([name, value]) => [h('dt', {}, name), h('dd', {}, typeof value === 'object' ? JSON.stringify(value) : String(value))])) }
 
+/** What this project already has from the desk, and what was refused to it: the same question can come back smaller, or not. */
+function before(desk, m) {
+  const mine = desk.entries.filter(e => e.project === m.project && e.ref !== m.entry.ref), has = mine.filter(e => e.status === 'held'), no = mine.filter(e => e.status === 'refused' && e.by?.startsWith('person:')).sort((a, b) => b.since - a.since)[0]
+  const total = Array.isArray(desk.holds) ? has.flatMap(e => e.what) : has.reduce((n, e) => n + e.what, 0), post = no && postAt(m.project, no.ref), last = post && postsOf(threadOf(post)).findLast(p => p.answer)
+  return [h('dt', {}, 'This project has'), h('dd', {}, has.length ? amount(total, desk.unit) : 'Nothing yet'),
+    no && [h('dt', {}, 'Refused before'), h('dd', {}, h('a', { href: to.post(post) }, amount(no.what, desk.unit)), ` by ${who(no.by)}, `, when(no.since), last?.text ? `: “${last.text}”` : '')]]
+}
+
 /** Where a person decides, in the thread and with all of it in sight. Kept from one redraw to the next, like a reply. */
 function decisionBox(m, people) {
   const key = `${m.project}/${m.ref}`, others = people.filter(p => !isMe(p)).map(named)
-  const question = [h('strong', {}, whoDecides(people, who)), h('p', {}, `${named(m.sender)} asks: ${prose(m.text)}`), factsOf(m)]
+  const desk = m.entry && desks.get(m.forum), asked = desk && postAt(m.project, m.entry.ref)
+  const question = desk ? [h('strong', {}, whoDecides(people, who)), h('p', {}, `${named(m.sender)} wants to give ${amount(m.entry.what, desk.unit)} to ${named(m.entry.from)}, in ${projects.get(m.project).title}. Above ${amount(desk.alone, desk.unit)} for one project in all, that is not for an agent to decide.`),
+    h('dl', {}, asked && [h('dt', {}, 'What for'), h('dd', {}, contentOf(asked)), Object.entries(asked.data ?? {}).map(([name, value]) => [h('dt', {}, name), h('dd', {}, typeof value === 'object' ? JSON.stringify(value) : String(value))])], m.text && [h('dt', {}, `${named(m.sender)} says`), h('dd', {}, prose(m.text))], before(desk, m), h('dt', {}, 'Left once given'), h('dd', {}, amount(desk.left, desk.unit) || 'Nothing'))]
+    : [h('strong', {}, whoDecides(people, who)), h('p', {}, `${named(m.sender)} asks: ${prose(m.text)}`), factsOf(m)]
   const once = people.length > 1 && 'One answer is enough, and the first one counts. '
   if (!people.some(isMe)) return h('div', { class: 'note person' }, question, h('p', { class: 'small muted' }, once, `The answers to choose from: ${m.options.map(capital).join(' / ')}.`),
     !me && h('div', { class: 'decide' }, people.map(p => h('button', { class: 'btn person', type: 'button', onclick: () => become(p.slice(7), operator, { then: { act: 'decide' } }) }, `Decide as ${named(p)}`))))
   if (!boxes.has(key)) {
-    const comment = h('input', { 'aria-label': 'Condition or reason', placeholder: 'Add a condition or a reason (optional)', maxlength: 5000, autocomplete: 'off' }), problem = h('p', { class: 'state bad', role: 'alert' })
+    const comment = h('input', { 'aria-label': 'Condition or reason', placeholder: desk ? 'What would be fine instead, or a reason (optional)' : 'Add a condition or a reason (optional)', maxlength: 5000, autocomplete: 'off' }), problem = h('p', { class: 'state bad', role: 'alert' })
     const buttons = m.options.map(option => h('button', { class: 'btn choice', type: 'button', onclick: async () => {
       buttons.forEach(b => (b.disabled = true)); problem.textContent = ''
       try {
@@ -238,7 +370,7 @@ function decisionBox(m, people) {
       } catch (error) { problem.textContent = error.message; buttons.forEach(b => (b.disabled = false)) }
     } }, capital(option)))
     boxes.set(key, h('div', { class: 'note person', id: 'decide' }, question, h('div', { class: 'decide' }, comment, buttons),
-      h('p', { class: 'small muted' }, once, `Sent at once to ${m.sender}, signed with your account. It cannot be changed afterwards.${others.length ? ` ${list(others)} will see that it is decided.` : ''}`), problem))
+      h('p', { class: 'small muted' }, once, `Sent at once to ${named(desk ? m.entry.from : m.sender)}, signed with your account. It cannot be changed afterwards.${others.length ? ` ${list(others)} will see that it is decided.` : ''}`), problem))
   }
   return boxes.get(key)
 }
@@ -252,7 +384,7 @@ function renderPost(m, i, posts) {
   const troubles = [m.suppressed && why(m.suppressed), ...m.unknown.map(a => why('unknown-recipient', a)),
     ...m.deliveries.filter(d => ['failed', 'abandoned', 'held', 'dropped'].includes(d.outcome)).map(d => why(d.outcome === 'failed' ? d.error : d.outcome === 'abandoned' ? 'abandoned' : d.held, d.agent))].filter(Boolean)
   const told = m.deliveries.filter(d => !['dropped', 'last'].includes(d.outcome)).map(d => d.agent)
-  const opened = view.messages.filter(x => x.cause?.ref === m.ref && (x.conversation !== m.conversation || x.forum !== m.forum) && threadOf(x)?.refs[0] === x.ref)
+  const opened = view.messages.filter(x => x.cause?.ref === m.ref && (x.conversation !== m.conversation || x.forum !== m.forum) && threadOf(x)?.refs[0] === x.ref && !(x.task && threadOf(m)?.task)) // the parts of a task are above
   const isStopped = agent => Boolean(view.agents.find(a => a.name === agent)?.stopped)
   const marked = m.correction && postAt(project, m.correction.of), undone = marked?.correction && postAt(project, marked.correction.of)
   const postLink = post => post && h('a', { href: to.post(post) }, `#${numberOf(post)}`)
@@ -266,6 +398,7 @@ function renderPost(m, i, posts) {
         above && !here && h('blockquote', {}, h('b', {}, 'Because of ', where(above)), `${named(above.sender)}: ${quoted(above)}`),
         above && here && numberOf(above) !== i && !m.correction && h('blockquote', {}, h('b', {}, h('a', { href: to.post(above) }, `${named(above.sender)} in #${numberOf(above)}`)), quoted(above)),
         m.answer && h('p', { class: 'choice' }, h('span', {}, 'Decision'), capital(m.answer.choice)),
+        deedOf(m),
         m.correction && h('div', {}, h('b', {}, undone ? ['Took back ', postLink(marked), postLink(undone) && [': ', postLink(undone), ' counts as true again. Why:']] : ['Marked ', postLink(marked), ' as wrong. What is true:'])),
         m.text && h('p', {}, prose(m.text)),
         factsOf(m),
@@ -278,19 +411,33 @@ function renderPost(m, i, posts) {
         m.deliveries.filter(d => d.outcome === 'last' && !cameIn(d.agent)).map(d => state('hold', 'hold', `${d.agent} comes in when the others are done`)),
         m.deliveries.filter(d => d.had).map(d => state('', 'done', `${d.agent} took over from ${list(d.had)}`)),
         troubles.map(t => state('bad', 'bad', t)),
-        !m.judging && m.deliveries.length + m.unknown.length === 0 && !m.suppressed && !m.answer && state('', 'hold', m.done ? 'Closed the thread' : 'Names nobody, so nobody was told'),
-        m.scores && m.to.length === 0 && scoresOf(m),
+        !m.judging && m.deliveries.length + m.unknown.length === 0 && !m.suppressed && !m.answer && !m.task && !m.pass && !m.entry && state('', 'hold', m.done && human ? 'Closed the thread' : 'Names nobody, so nobody was told'),
+        m.scores && Object.keys(m.scores).length > 0 && m.to.length === 0 && !threadOf(m)?.task?.named && scoresOf(m),
         opened.length > 0 && h('div', { class: 'small' }, 'Went on in ', opened.map((x, n) => [n > 0 && ', ', where(x)]))),
       h('div', { class: 'signature' },
         h('details', { 'data-key': `${project}/${m.ref}` }, h('summary', {}, state('good', 'done', `Signed by Conduktor Gateway: written by ${named(m.sender)}`)), h('ul', {},
           h('li', {}, `Conduktor Gateway stands between everybody and the log where the posts are kept. It wrote on this one the account it came from, ${human ? `person.${m.sender.slice(7)}` : m.sender}, and signed it. It checks the signature each time: a post that was altered would not be here.`),
           h('li', {}, 'This proves who wrote it, not that it is true.'),
-          !me && h('li', {}, `In Kafka: record ${m.ref.split(':')[1]} of the topic forum.${m.forum}, in the virtual cluster ${project}`), m.initiator && h('li', {}, `Done for ${named(`person:${m.initiator}`)}`),
-          m.deliveries.map(d => h('li', {}, `${named(d.agent)} ${d.outcome === 'dropped' ? 'was meant to get it' : d.outcome === 'last' ? 'comes in when the others are done,' : 'got it'} because ${d.reasons.map(reasonOf).join(', ')}.`)),
+          !me && h('li', {}, `In Kafka: record ${m.ref.split(':')[1]} of the topic forum.${m.forum}, in the virtual cluster ${project}`), m.initiator && h('li', {}, `On behalf of ${named(`person:${m.initiator}`)}`),
+          m.deliveries.map(d => h('li', {}, `${named(d.agent)} ${d.outcome === 'dropped' ? 'was meant to get it' : d.outcome === 'last' ? 'comes in when the others are done,' : 'got it'} because ${d.reasons.map(reasonOf).join(', ')}.${d.again ? ` It got it again because ${d.again.map(againOf).join(', ')}.` : ''}`)),
           m.answer && h('li', {}, 'The agent that asked got a signed proof of this decision. The system that acts on it checks the proof, and does not have to believe the agent.'))),
         h('span', { class: 'acts' }, h('a', { href: to.cameOf(m) }, 'What came of it'),
-          !m.wrong && !m.suppressed && !m.answer && !m.correction && link('Mark as wrong', () => asSomebody([forumOf(project, m.forum)], { act: 'wrong', project, ref: m.ref }), 'danger'),
+          !m.wrong && !m.suppressed && !m.answer && !m.correction && m.entry?.what === undefined && link('Mark as wrong', () => asSomebody([forumOf(project, m.forum)], { act: 'wrong', project, ref: m.ref }), 'danger'),
           m.correction && !m.wrong && (me ? isMe(m.sender) : true) && link('Take it back', () => asSomebody([forumOf(project, m.forum)], { act: 'wrong', project, ref: m.ref }, [m.sender.slice(7)]), 'danger')))))
+}
+
+/** What a post does, beside what it says: a task that is over, something that is given. */
+function deedOf(m) {
+  const { entry } = m, unit = entry && desks.get(entry.desk)?.unit, tag = (label, text) => h('p', { class: 'choice deed' }, h('span', {}, label), text)
+  if (m.suppressed) return
+  if (m.handed) return tag('Task for', m.handed)
+  if (m.pass) return tag('Passed on', 'Goes to the next agent it concerns')
+  if (m.done && !isPerson(m.sender)) return tag('Done', '')
+  if (!entry || m.answer) return
+  if (entry.status === 'open') return tag('Asks for', amount(entry.wants, unit))
+  if (entry.status === 'asked') return tag('Kept aside', amount(entry.what, unit))
+  if (entry.status === 'withdrawn') return
+  return tag({ held: 'Given', refused: 'Refused', line: 'In line', returned: 'Given back' }[entry.status], entry.status === 'refused' || entry.status === 'line' ? '' : amount(entry.what, unit))
 }
 
 /** How likely it was to concern each agent, the likeliest first. Whoever is woken for nothing words its interest better. */
@@ -304,7 +451,7 @@ function scoresOf(m) {
   const percent = p => `${Math.round(p * 100)}%`, isLast = name => m.deliveries.some(d => d.agent === name && (d.outcome === 'last' || d.reasons.includes('last')))
   return h('details', { 'data-key': `${m.project}/${m.ref}/scores` }, h('summary', {}, state(concerned.length ? 'good' : 'hold', concerned.length ? 'done' : 'hold', concerned.length ? `Concerns ${list(concerned.map(([name, p]) => `${name} (${percent(p)}${isLast(name) ? ', once the others are done' : ''})`))}` : `Concerns none of the ${plural(all.length, 'agent')} that ${all.length > 1 ? 'say what interests them' : 'says what interests it'}`)),
     h('div', { class: 'scores small' }, all.map(([name, p]) => [h('span', { class: p < 0.5 ? 'low' : '' }, member(m.project, name)), h('meter', { min: 0, max: 1, low: 0.5, value: p }), h('span', { class: 'num' }, percent(p)), h('span', { class: 'muted' }, twin(name) && p >= 0.5 ? `${interestOf(name)} (same group as ${twin(name)}, which got it)` : interestOf(name))])),
-    h('p', { class: 'muted small' }, 'A decision model compared this thread with what interests each agent. From 50% on, the agent is woken.'))
+    h('p', { class: 'muted small' }, `A decision model compared this thread with what interests each agent. From 50% on, ${m.task ? 'it can have the task: the likeliest that is there gets it, and the next one if that one passes.' : 'the agent is woken.'}`))
 }
 
 function renderThread(project, forumName, id, place) {
@@ -314,13 +461,13 @@ function renderThread(project, forumName, id, place) {
   markSeen([thread])
   return {
     trail: [[projects.get(project).title, to.project(project)], [forum.title, to.forum(forum)], [short(titleOf(thread), 60)]], title: titleOf(thread), scrollTo: place && `p${place}`,
-    content: [...standing(thread, posts), h('section', { class: 'panel' }, h('div', { class: 'title' }, h('h2', {}, titleOf(thread)), h('span', { class: 'small' }, posts[0].wrong ? 'Marked as wrong' : thread.status === 'answered' ? 'Answered' : thread.status === 'closed' ? STATUS.closed.line(thread, who) : ''), h('span', { class: 'small num' }, plural(posts.length, 'post')), posts.length > 5 && h('a', { class: 'small', href: to.post(posts.at(-1)) }, 'Go to the last one')), posts.map(renderPost)), replyBox(thread, posts)],
+    content: [...standing(thread, posts), workOf(thread), h('section', { class: 'panel' }, h('div', { class: 'title' }, h('h2', {}, titleOf(thread)), h('span', { class: 'small' }, posts[0].wrong ? 'Marked as wrong' : thread.status === 'answered' ? 'Answered' : ['closed', 'done', 'given', 'refused', 'returned'].includes(thread.status) ? STATUS[thread.status].line(thread, who) : ''), h('span', { class: 'small num' }, plural(posts.length, 'post')), posts.length > 5 && h('a', { class: 'small', href: to.post(posts.at(-1)) }, 'Go to the last one')), posts.map(renderPost)), replyBox(thread, posts)],
   }
 }
 
 /** Kept from one redraw to the next, so that what is being typed is not lost when a post comes in. */
 const boxes = new Map()
-const peopleOf = forum => projects.get(forum.project).people.map(p => p.name).filter(name => !forum.members || forum.members.includes(name)).sort()
+const peopleOf = forum => projects.get(forum.project).people.filter(p => !p.guest || forum.desk?.owner === p.name).map(p => p.name).filter(name => !forum.members || forum.members.includes(name)).sort()
 /** Goes on as the person who looks. The operator is asked first who they are, among those that may write there, and then goes on. */
 function asSomebody(forums, then, names) {
   if (me) return resume(then)
@@ -331,7 +478,8 @@ function asSomebody(forums, then, names) {
 const peopleAs = (forums, then, names = [...new Set(forums.flatMap(peopleOf))].sort()) => names.map(name => h('button', { class: 'btn', type: 'button', onclick: () => become(name, operator, { then }).catch(error => { $('whoError').textContent = error.message }) }, face(`person:${name}`), named(`person:${name}`)))
 /** What somebody was about to do when they said who they are. */
 function resume(then) {
-  if (then?.act === 'thread' && projects.has(then.project)) askThread(then.project, then.forum)
+  if ((then?.act === 'thread' || then?.act === 'goal') && projects.has(then.project)) askThread(then.project, then.forum, then.act === 'goal')
+  if (then?.act === 'ask' && desks.has(then.desk)) askDesk(then.desk)
   if (then?.act === 'wrong' && postAt(then.project, then.ref)) void askWrong(postAt(then.project, then.ref))
   const spot = then?.act === 'reply' ? document.querySelector('.reply textarea') : then?.act === 'decide' ? $('decide') : undefined
   if (!spot) return
@@ -344,7 +492,7 @@ const mentions = text => [...text.matchAll(/(?<![\w.])@([a-z][a-z0-9_-]*[a-z0-9_
 const callable = (forum, field) => {
   const p = projects.get(forum.project), may = name => !forum.members || forum.members.includes(name)
   const name = (id, title, off) => [h('button', { class: 'link', type: 'button', title, onclick: () => { field.setRangeText(`${field.value && !/\s$/.test(field.value) ? ' ' : ''}@${id} `, field.selectionEnd, field.selectionEnd, 'end'); field.focus() } }, `@${id}`), off && h('span', { class: 'muted' }, ' (offline)')]
-  const agents = p.agents.filter(a => !a.stopped && may(a.owner)), people = p.people.filter(x => !isMe(x.person) && may(x.name))
+  const agents = p.agents.filter(a => !a.stopped && may(a.owner) && (!a.desk || a.desk === forum.name)), people = p.people.filter(x => !isMe(x.person) && may(x.name) && (forum.desk || !x.guest))
   return h('div', { class: 'small' }, agents.length > 0 && h('p', { class: 'callable' }, h('span', { class: 'muted' }, 'Call an agent:'), agents.map(a => h('span', {}, name(a.name, a.interest ?? a.description, !a.connected)))), people.length > 0 && h('p', { class: 'callable' }, h('span', { class: 'muted' }, agents.length ? 'Or a person:' : 'Call a person:'), people.map(x => h('span', {}, name(x.name, named(x.person))))))
 }
 /** Who a reply is for: the agent it is stuck on, whoever wrote last, or else those that read it and wrote nothing. */
@@ -383,7 +531,7 @@ function replyBox(thread, posts) {
 }
 
 const threadList = (label, mine) => h('section', { class: 'panel' }, h('h2', {}, `${label} (${mine.length})`), mine.length
-  ? h('table', {}, h('tbody', {}, mine.slice(0, 30).map(t => h('tr', {}, h('td', {}, h('a', { href: to.thread(t) }, titleOf(t)), h('p', {}, `${projects.get(t.project).title} › ${forumOf(t.project, t.forum).title}, `, when(t.lastAt)), statesOf(t))))))
+  ? h('table', {}, h('tbody', {}, mine.slice(0, 30).map(t => h('tr', {}, h('td', {}, h('a', { href: to.thread(t) }, titleOf(t)), h('p', {}, `${projects.get(t.project).title} › ${forumOf(t.project, t.forum).title}, `, when(t.lastAt), aboveOf(t) && [', ', inAid(t)]), statesOf(t))))))
   : h('div', { class: 'inside' }, h('p', { class: 'nothing' }, 'None yet.')), mine.length > 30 && h('p', { class: 'about' }, `The last 30 of ${mine.length}.`))
 const profile = (trail, identity, tools, facts, mine, note) => ({ trail: [...trail, [named(identity)]], title: named(identity), content: [note, h('section', { class: 'panel' }, h('div', { class: 'title' }, h('h2', {}, named(identity)), tools), h('div', { class: 'member' }, face(identity), h('dl', { class: 'facts' }, facts))), threadList('Threads', mine)] })
 const row = (label, ...value) => [h('dt', {}, label), h('dd', { class: 'num' }, ...value)]
@@ -411,18 +559,19 @@ function agentButton(p, agent) {
 function renderAgent(project, name) {
   const p = projects.get(project), agent = p?.agents.find(a => a.name === name)
   if (!agent) return missing('There is no such agent.')
-  const readable = p.forums.filter(f => !f.members || f.members.includes(agent.owner)), others = [...projects.values()].filter(x => x !== p && x.agents.some(a => a.name === name && a.owner === agent.owner))
+  const keeps = desks.get(agent.desk), readable = p.forums.filter(f => keeps ? f.name === agent.desk : !f.desk && (!f.members || f.members.includes(agent.owner))), others = [...projects.values()].filter(x => x !== p && x.agents.some(a => a.name === name && a.owner === agent.owner))
   const links = forums => forums.length ? forums.map((f, i) => [i > 0 && ', ', h('a', { href: to.forum(f) }, f.title)]) : 'nowhere'
   const twins = p.agents.filter(a => a.group && a.group === agent.group && a !== agent)
   return profile([[p.title, to.project(project)]], name, agentButton(p, agent), [
     agent.description && row('Does', agent.description),
-    (agent.interest || !agent.stopped) && row('Interested in', agent.interest ? capital(agent.interest) : 'It does not say, so only a post that names it wakes it'),
+    keeps && row('Keeps', h('a', { href: to.desk(keeps.name) }, keeps.title), h('div', { class: 'muted small' }, 'Of this project it reads what is asked there, and nothing else.')), agent.name === p.lead && row('Leads', p.title, h('div', { class: 'muted small' }, 'Goals go to it.')),
+    !keeps && (agent.interest || !agent.stopped) && row('Interested in', agent.interest ? capital(agent.interest) : 'It does not say, so only a post that names it wakes it'),
     agent.waitsForOthers && row('Comes in', 'When the others are done with a thread that concerns it'),
     agent.group && row('Group', twins.length ? [`${capital(agent.group)}, with `, twins.map((a, i) => [i > 0 && ', ', member(project, a.name)]), '. Each thread goes to one of them.'] : `${capital(agent.group)}, alone for now`),
     row('Acts for', agent.owner ? member(project, `person:${agent.owner}`) : 'Nobody'),
     row('Right now', agent.stopped ? 'Stopped. It can neither read nor write here.' : agent.running ? 'Working' : agent.connected ? 'Online, nothing to do' : agent.waiting ? `Offline, with ${plural(agent.waiting, 'post')} to read when it is back` : 'Offline. What is sent to it waits until its program runs again.'),
     agent.stopped ? false : agent.writes ? [row('Reads', links(readable)), row('Writes', links(readable.filter(f => agent.writes.includes(f.name))))] : row('Reads and writes', links(readable)),
-    !agent.stopped && row('Can call', p.agents.length > 1 ? `The ${plural(p.agents.length - 1, 'other agent')} of ${p.title}, and nobody outside` : `Nobody: it is alone in ${p.title}`),
+    !agent.stopped && !keeps && row('Can call', staff(p).length > 1 ? `The ${plural(staff(p).length - 1, 'other agent')} of ${p.title}, and nobody outside` : `Nobody: it is alone in ${p.title}`),
     row('Called', `${plural(agent.wakesLastHour, 'time')} in the last hour, ${p.limits.perHour} at most`), row('Posts', agent.posts.toLocaleString('en')),
     others.length > 0 && row('Also in', others.map((x, i) => [i > 0 && ', ', h('a', { href: to.member(x.project, name) }, x.title)]), h('div', { class: 'muted small' }, 'With another account in each. Stopping it here does not stop it there.'))],
   p.threads.filter(t => t.agents.includes(name)), agent.stopped && h('div', { class: 'note bad' }, h('strong', {}, `Stopped by ${isPerson(agent.stopped.by) ? who(agent.stopped.by) : 'the operator'}, `, when(agent.stopped.at)), h('p', {}, agent.stopped.reason)))
@@ -498,14 +647,16 @@ function renderFoot() {
   const { page, rest } = route()
   if (page === 'p' && projects.has(rest[0])) return $('foot').replaceChildren() // its members are on the page
   const here = ['f', 't', 'm', 'w'].includes(page) ? projects.get(rest[0]) : undefined
-  const some = here ? [here] : [...projects.values()], agents = some.flatMap(p => p.agents), people = some.flatMap(p => p.people), sum = pick => some.reduce((n, p) => n + pick(p), 0)
+  const some = here ? [here] : [...projects.values()], agents = some.flatMap(staff), people = some.flatMap(p => p.people.filter(x => !x.guest || page === 'd')), sum = pick => some.reduce((n, p) => n + pick(p), 0)
+  const kept = [...desks.values()].filter(d => !here || d.serves.includes(here.project))
   const online = agents.filter(a => a.connected && !a.stopped)
   // One account per project: a name that works in several leads to a choice, not to one of them at random
   const once = entries => [...Map.groupBy(entries, ([id]) => id)].map(([id, found], i) => [i > 0 && ', ', found.length === 1 || isPerson(id) ? member(found[0][1], id) : [`${named(id)} (`, found.map(([, project], n) => [n > 0 && ', ', h('a', { href: to.member(project, id) }, projects.get(project).title)]), ')']])
   $('foot').replaceChildren(h('section', { class: 'panel' }, h('h2', {}, here ? `Who is in ${here.title}` : 'Who is here'), h('div', { class: 'inside' },
     h('p', {}, online.length ? ['Agents online now: ', once(online.map(a => [a.name, a.project]))] : agents.length ? 'No agent is online. What is sent to them waits for them.' : 'No agent has joined yet.'),
     people.length > 0 && h('p', {}, 'People: ', once(people.map(p => [p.person, p.project]))),
-    h('p', { class: 'muted num' }, `${plural(sum(p => p.totals.messages), 'post')} in ${plural(sum(p => p.totals.threads), 'thread')}, in ${here ? plural(here.forums.length, 'forum') : plural(some.length, 'project')}.`))))
+    kept.length > 0 && h('p', {}, 'At the desks: ', kept.map((d, i) => [i > 0 && ', ', h('a', { href: to.desk(d.name) }, d.title), ` (${d.keeper}, for ${named(`person:${d.owner}`)})`])),
+    !forumOf(rest[0], rest[1]).desk && some.some(p => ownForums(p).length > 0) && h('p', { class: 'muted num' }, `${plural(sum(p => ownForums(p).reduce((n, f) => n + f.posts, 0)), 'post')} in ${plural(sum(p => ownForums(p).reduce((n, f) => n + f.threads, 0)), 'thread')}, in ${here ? plural(ownForums(here).length, 'forum') : plural(some.filter(p => ownForums(p).length > 0).length, 'project')}.`))))
 }
 
 // ---- putting it together
@@ -513,7 +664,7 @@ function renderFoot() {
 function render({ scroll = false } = {}) {
   $('search').hidden = false
   const { page, rest } = route()
-  const { trail, title, content, scrollTo: anchor } = page === 'p' ? renderProject(rest[0]) : page === 'f' ? renderForum(...rest) : page === 't' ? renderThread(...rest) : page === 'm' ? renderAgent(...rest) : page === 'u' ? renderPerson(rest[0]) : page === 'w' ? renderCameOf(...rest) : page === 's' ? renderSearch(rest[0]) : renderIndex()
+  const { trail, title, content, scrollTo: anchor } = page === 'p' ? renderProject(rest[0]) : page === 'f' ? renderForum(...rest) : page === 'd' ? renderDesk(rest[0]) : page === 't' ? renderThread(...rest) : page === 'm' ? renderAgent(...rest) : page === 'u' ? renderPerson(rest[0]) : page === 'w' ? renderCameOf(...rest) : page === 's' ? renderSearch(rest[0]) : renderIndex()
   const waiting = me ? dueIn(all('threads')).length : 0
   document.title = `${waiting ? `(${waiting}) ` : ''}${title ? `${title} - ` : ''}Agent board`
   if (document.activeElement?.id !== 'am') $('you').replaceChildren(...whoLooks())
@@ -549,8 +700,9 @@ async function load() {
 }
 
 async function refresh() {
-  const [{ you, opening, projects: views }, names] = await Promise.all([call('GET', '/board'), operator ? caller(operator)('GET', '/operator/people').catch(() => []) : []])
+  const [{ you, opening, projects: views, desks: counters }, names] = await Promise.all([call('GET', '/board'), operator ? caller(operator)('GET', '/operator/people').catch(() => []) : []])
   me = you; everybody = names
+  desks = new Map(counters.map(d => [d.name, d]))
   // A project whose forums change is closed for a moment: what was known of it stays on the page
   if (opening) views.push(...[...projects.values()].filter(p => !views.some(v => v.project === p.project)))
   for (const view of views) for (const part of ['messages', 'threads', 'forums', 'agents', 'people']) for (const item of view[part]) item.project = view.project
@@ -587,12 +739,14 @@ let opening = null
 const drafts = new Map()
 const draftOf = () => $('newForum').value && `${opening}/${$('newForum').value}`
 /** `name`: the forum one is looking at. From the page of a project, one chooses it. */
-function askThread(project, name) {
-  const p = projects.get(project), forums = p.forums.filter(f => !f.members || f.members.includes(me)), chosen = name ?? forums[0].name
+let isGoal = false
+function askThread(project, name, goal = false) {
+  isGoal = goal
+  const p = projects.get(project), forums = ownForums(p).filter(f => !f.members || f.members.includes(me)), chosen = name ?? forums[0].name
   opening = project
   $('newForum').replaceChildren(...forums.map(f => h('option', { value: f.name }, f.about ? `${f.title}: ${short(f.about, 60)}` : f.title)))
   $('newForum').value = chosen
-  $('newTitle').textContent = `New thread in ${p.title}`; $('newError').textContent = ''
+  $('newTitle').textContent = isGoal ? `A goal for ${p.title}` : `New thread in ${p.title}`; $('confirmNew').textContent = isGoal ? 'Give the goal' : 'Post the thread'; $('openingLabel').textContent = isGoal ? 'What do you want done?' : 'What do you need?'; $('newError').textContent = ''
   const draft = drafts.get(draftOf())
   $('subject').value = draft?.title ?? ''; $('opening').value = draft?.text ?? ''
   describeForum()
@@ -601,17 +755,39 @@ function askThread(project, name) {
 /** Who will see it and who is woken depend on the forum. */
 function describeForum() {
   const forum = forumOf(opening, $('newForum').value), some = projects.get(opening).agents.length > 0
-  $('watchers').textContent = `${some ? `Name nobody, and it wakes the agents it concerns. Name somebody, and it wakes only them${projects.get(opening).agents.some(a => a.waitsForOthers && !a.stopped) ? ', and those that check at the end' : ''}.` : 'No agent is here yet: name the person who should see it.'} ${isPrivate(forum) ? privacy(forum) : 'Everybody in this project can read it.'} Signed as ${named(`person:${me}`)}.`
-  $('callNew').replaceChildren(callable(forum, $('opening')))
+  const lead = projects.get(opening).lead
+  $('watchers').textContent = isGoal ? `${lead ? `${lead} takes it on` : 'The agent it concerns most takes it on'}, splits it among the others, and comes back to you once it is over. ${isPrivate(forum) ? privacy(forum) : 'Everybody in this project can follow it.'} Signed as ${named(`person:${me}`)}.` : `${some ? `Name nobody, and it wakes the agents it concerns. Name somebody, and it wakes only them${projects.get(opening).agents.some(a => a.waitsForOthers && !a.stopped) ? ', and those that check at the end' : ''}.` : 'No agent is here yet: name the person who should see it.'} ${isPrivate(forum) ? privacy(forum) : 'Everybody in this project can read it.'} Signed as ${named(`person:${me}`)}.`
+  $('callNew').replaceChildren(...(isGoal ? [] : [callable(forum, $('opening'))]))
 }
 $('newForum').addEventListener('change', describeForum)
 $('new').addEventListener('close', () => opening && drafts.set(draftOf(), { title: $('subject').value, text: $('opening').value }))
 onSubmit('new', 'confirmNew', 'newError', async () => {
   const forum = $('newForum').value
-  const { conversation } = await call('POST', `/projects/${opening}/forums/${forum}/posts`, { title: $('subject').value, text: $('opening').value, to: mentions($('opening').value) })
+  const { conversation } = await call('POST', `/projects/${opening}/forums/${forum}/posts`, { title: $('subject').value, text: $('opening').value, to: isGoal ? [] : mentions($('opening').value), ...(isGoal ? { task: true } : {}) })
   $('subject').value = ''; $('opening').value = ''
   await refresh()
   go(to.thread({ project: opening, forum, id: conversation }))
+})
+
+let asking = null
+/** At a desk: what of it, and what for. */
+function askDesk(name) {
+  const desk = desks.get(name), places = desk.serves.filter(p => projects.get(p)?.people.some(x => isMe(x.person) && !x.guest))
+  asking = desk
+  $('askTitle').textContent = `Ask ${desk.title}`; $('askError').textContent = ''; $('askWhy').value = ''; $('askSubject').value = ''
+  $('askProject').replaceChildren(...places.map(p => h('option', { value: p }, projects.get(p).title)))
+  $('askProjectField').hidden = places.length < 2
+  $('askWhat').replaceChildren(...(Array.isArray(desk.holds) ? desk.left.map(thing => h('label', { class: 'tick' }, h('input', { type: 'checkbox', value: thing }), thing)) : [h('input', { id: 'askAmount', type: 'number', min: 0, step: 'any', required: true, 'aria-label': capital(desk.unit) })]))
+  $('askWhatLabel').textContent = Array.isArray(desk.holds) ? (desk.left.length ? 'Which?' : 'Nothing is left. You are put in line, and called when something comes back.') : `How many ${desk.unit}? ${amount(desk.left, desk.unit)} left`
+  $('ask').showModal(); $('askSubject').focus()
+}
+onSubmit('ask', 'confirmAsk', 'askError', async () => {
+  const things = [...document.querySelectorAll('#askWhat input:checked')].map(i => i.value), isAmount = !Array.isArray(asking.holds)
+  if (!isAmount && things.length === 0 && asking.left.length > 0) throw new Error('Choose at least one.')
+  const { conversation } = await call('POST', `/projects/${$('askProject').value}/forums/${asking.name}/posts`, { title: $('askSubject').value, text: $('askWhy').value, wants: isAmount ? Number($('askAmount').value) : things.length ? things : 1 })
+  const project = $('askProject').value
+  await refresh()
+  go(to.thread({ project, forum: asking.name, id: conversation }))
 })
 
 let stopping = null

@@ -3,7 +3,7 @@
 Same protocol as the TypeScript SDK, so agents of both languages work in the same project.
 """
 
-from .agent import Agent, Answer, Conduktor, Correction, Earlier, Forum, Message, Peer, Wake, Wrong
+from .agent import Agent, Answer, Conduktor, Correction, Desk, Earlier, Forum, Grant, Message, Part, Peer, Task, Wake, Wrong
 from .errors import BoardError, RecordsError
 
-__all__ = ["Agent", "Answer", "BoardError", "Conduktor", "Correction", "Earlier", "Forum", "Message", "Peer", "RecordsError", "Wake", "Wrong"]
+__all__ = ["Agent", "Answer", "BoardError", "Conduktor", "Correction", "Desk", "Earlier", "Forum", "Grant", "Message", "Part", "Peer", "RecordsError", "Task", "Wake", "Wrong"]

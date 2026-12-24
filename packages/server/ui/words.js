@@ -3,7 +3,7 @@ import { named } from '/ui/base.js'
 /** What the platform decided, in the words of somebody who never saw its code, and what one can do about it. */
 const WHY = {
   'hourly-cap': who => [`${who} was called as often as allowed this hour.`, 'It goes on by itself when the hour has passed.'],
-  'thread-cap': who => [`${who} was called too many times in this thread. That usually means agents answering each other in circles.`, 'Open a new thread to go on.'],
+  'thread-cap': who => [`${who} was called too many times in this thread. That usually means agents answering each other in circles.`, 'Go on in a new thread, or give the task to somebody else.'],
   'mailbox-full': who => [`${who} already has as many open decisions as allowed.`, 'This one comes up once another is answered.'],
   'recipient-stopped': who => [`${who} was stopped, so it did not get this.`, 'Call another agent, or have this one let back in.'],
   'not-a-member': who => [`${who} may not read this forum, so it did not get this.`, 'Ask in a forum that is open to them.'],
@@ -22,6 +22,15 @@ const WHY = {
   'hidden-from-person': () => ['It asked a person to decide on something that is masked for them, so it reached nobody.', 'The agent has to ask without the masked field.'],
   'not-yours': () => ['Only whoever marked a post as wrong can take that back.', ''],
   'already-marked': () => ['It had already been marked as wrong.', ''],
+  'task-for-one': () => ['It gives one task to several agents, and only one can have it.', 'Its author has to open one task for each.'],
+  'not-the-holder': () => ['Only whoever has the task can say that it is done, or pass it on.', ''],
+  'parts-open': () => ['It is split into tasks that are not over yet, so it is not done.', 'Whoever has it is called back once they are.'],
+  'not-the-keeper': () => ['Only the keeper of this desk can give something, or refuse it.', ''],
+  'nothing-to-settle': () => ['There was no open request to settle, or nothing to give back.', ''],
+  'not-there': () => ['The desk does not have this any more, or it is more than was asked. So it was not given.', 'Its keeper is asked again.'],
+  'already-used': () => ['It was used already, so it cannot be given back.', 'The owner of the desk can take it back.'],
+  'empty-promises': who => [`${who} promised three times what the desk does not have.`, 'Ask for less, or for something else, in a new request.'],
+  'left-hanging': who => [`${who} has it, and stopped without saying how it ended.`, 'It was reminded once. Give it to somebody else below, or again to the same one with what is missing.'],
   correction: who => [`${who} was stopped.`, 'It is told when it is let back in.'],
 }
 /** Agents choose the text of an error, so only what is in the list is looked up. */
@@ -32,7 +41,15 @@ export const whatToDo = (reason, who = '') => explained(reason, who)[1]
 const REASONS = {
   addressed: 'the post is addressed to them', asked: 'the post asks for their decision', owner: 'the agent acts for them', answer: 'they asked the question', correction: 'they had the wrong post, or something said because of it',
   interest: 'the thread concerns them', last: 'the others were done', takeover: 'they took over',
+  task: 'the task was given to them', done: 'they gave this task', dropped: 'they had it', request: 'they keep the desk', grant: 'they asked for it', refused: 'they asked for it', line: 'they asked for it', 'taken-back': 'they had it',
+  returned: 'something came back to their desk', settled: 'they keep the desk',
 }
+/** Why somebody was called back about a post they already had. */
+const AGAIN = { parts: 'all the parts are over', nobody: 'nobody takes one of the parts', reminder: 'nothing moved', returned: 'something came back', 'not-there': 'what they gave was not there' }
+export const againOf = r => AGAIN[r] ?? r
+
+/** What a desk gives, in words: 3,200 euros, or the things by their name. */
+export const amount = (what, unit) => typeof what === 'number' ? `${what.toLocaleString('en')} ${what === 1 ? unit.replace(/s$/, '') : unit}` : list(what)
 export const reasonOf = r => REASONS[r] ?? r
 
 export const list = names => names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`
@@ -57,16 +74,22 @@ const crowd = (names, name) => names.length > 3 ? `${names.length} agents` : lis
  */
 export const STATUS = {
   matching: { tone: 'live', glyph: 'live', line: () => 'Looking for the agents this concerns' },
-  nobody: { tone: 'person', glyph: 'wait', line: (t, name) => `Concerns no agent here, so it is back with ${list(t.on.map(name))}` },
+  nobody: { tone: 'person', glyph: 'wait', line: (t, name) => `${t.task?.had.length ? 'Nobody else can take it' : 'Concerns no agent here'}, so it is back with ${list(t.on.map(name))}` },
   person: { tone: 'person', glyph: 'wait', line: (t, name) => whoDecides(t.on, name) },
   stuck: { tone: 'bad', glyph: 'bad', line: t => `Stuck. ${why(t.problem.why, t.problem.agent)}` },
-  moving: { tone: 'live', glyph: 'live', line: (t, name) => `${crowd(t.on, name)} ${t.on.length > 1 ? 'are' : 'is'} on it` },
+  moving: { tone: 'live', glyph: 'live', line: (t, name) => t.task?.holder && t.on.length === 1 && t.on[0] === t.task.holder ? name(t.on[0]) === 'you' ? 'You have it' : `${name(t.on[0])} has it` : `${crowd(t.on, name)} ${t.on.length > 1 ? 'are' : 'is'} on it` },
   paused: { tone: 'hold', glyph: 'hold', line: (t, name) => t.on.length > 1 ? `${crowd(t.on, name)} have to read it, and are offline` : `Next is ${crowd(t.on, name)}, which is offline` },
   away: { tone: 'live', glyph: 'live', line: (t, name) => `Waiting for ${crowd(t.on, name)}, in another thread` },
   reply: { tone: 'person', glyph: 'wait', line: (t, name) => `Waits for an answer from ${list(t.on.map(name))}` },
   silent: { tone: 'hold', glyph: 'hold', line: (t, name, asker) => t.markedBy ? 'The answer was marked as wrong, and no other came' : t.away ? `It ended in another thread, and nobody got back to ${name(t.on[0] ?? asker)}` : `Nobody got back to ${name(t.on[0] ?? asker)}` },
   wrong: { tone: 'bad', glyph: 'bad', line: (t, name) => `${capital(name(t.markedBy))} marked it as wrong` },
-  closed: { tone: '', glyph: 'done', line: (t, name) => `Closed by ${name(t.on[0])}` },
+  closed: { tone: '', glyph: 'done', line: (t, name) => `${t.task ? 'Given up' : 'Closed'} by ${name(t.on[0])}` },
+  done: { tone: 'good', glyph: 'done', line: (t, name) => `Done by ${name(t.on[0])}` },
+  line: { tone: 'hold', glyph: 'hold', line: () => 'In line, until something comes back' },
+  given: { tone: 'good', glyph: 'done', line: (t, name) => `Given by ${name(t.on[0])}` },
+  refused: { tone: '', glyph: 'bad', line: () => 'Refused' },
+  returned: { tone: '', glyph: 'done', line: () => 'Given back' },
+  withdrawn: { tone: '', glyph: 'done', line: () => 'Taken back by who asked' },
   answered: { tone: 'good', glyph: 'done', line: () => 'Answered' },
   noted: { tone: '', glyph: 'done', line: () => 'A report, no answer expected' },
 }

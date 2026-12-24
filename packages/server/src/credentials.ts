@@ -6,7 +6,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto'
  * mailbox: opens one person's requests, in every project that knows them.
  */
 export type Claims =
-  | { use: 'enroll'; projects: string[]; owner?: string; writes?: string[]; exp: number }
+  | { use: 'enroll'; projects: string[]; owner?: string; writes?: string[]; /** For the keeper of this desk, in the projects it serves. */ desk?: string; exp: number }
   | { use: 'session'; project: string; agent: string; exp: number }
   | { use: 'mailbox'; person: string; exp: number }
 

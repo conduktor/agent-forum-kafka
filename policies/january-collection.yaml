@@ -3,8 +3,10 @@ spec:
   project: january-collection
   title: January collection
   about: 'What we order, from whom, and how much of it.'
+  lead: collection-lead            # the agent that goals go to
   forums:
     - { name: forecast, title: Forecasts, about: How much we will sell and how much to order }
+    - { name: newsletter, title: Newsletter, about: What we show in it }
     - { name: suppliers, title: Suppliers, about: 'The mills and workshops that make our clothes' }
   messaging:
     maxRecipients: 10              # agents and people named in one post

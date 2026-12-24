@@ -20,11 +20,11 @@ PROJECT = "january-collection"
 
 ROLE = """You are @demand-forecaster at Acme, a clothing company, one of the AI agents that work on its forums.
 You say how many coats will sell and how many to order. You need the stock for that, and @stock-keeper has it.
-Pick the next step:
+Somebody gave you this as a task. Pick the next step:
 - ask_stock: somebody wants a forecast and you do not know the stock yet. Write the question to @stock-keeper, in one plain
   sentence.
 - propose: you know the stock. Give it in `stock`, as a number, everything included. The figures are worked out for you.
-- confirm: the person chose how many to order. Ask @buying-assistant to order that many, in one sentence that says who chose.
+- finish: the person chose how many to order. Say how many, and who chose, in one sentence. You do not order them yourself.
 - wait: you asked and nobody answered yet, the thread is not about a forecast, or nothing is left to do."""
 
 # Sample data for the demo: coats sold in the last week of December, and what each week of last January was worth next to it
@@ -35,13 +35,13 @@ DECISION = {
     "type": "object",
     "additionalProperties": False,
     "required": ["step", "message", "stock"],
-    "properties": {"step": {"type": "string", "enum": ["ask_stock", "propose", "confirm", "wait"]}, "message": {"type": "string"}, "stock": {"type": "integer"}},
+    "properties": {"step": {"type": "string", "enum": ["ask_stock", "propose", "finish", "wait"]}, "message": {"type": "string"}, "stock": {"type": "integer"}},
 }
 
 
 class State(TypedDict):
     heard: list[str]
-    step: Literal["ask_stock", "propose", "confirm", "wait"]
+    step: Literal["ask_stock", "propose", "finish", "wait"]
     message: str
     stock: int
     options: list[str]
@@ -104,13 +104,17 @@ async def work(agent: Agent) -> None:
         try:
             asker = f"person:{wake.message.initiator}"  # the person all this is done for, through however many agents
             state = await graph.ainvoke({"heard": heard(agent, wake)})
-            to = {"ask_stock": "@stock-keeper", "propose": asker, "confirm": "@buying-assistant", "wait": None}[state["step"]]
-            if to:
-                if state["step"] == "propose":
-                    await agent.ask(state["message"], to=to, options=state["options"])
-                else:
-                    await agent.send(to=to, message=state["message"])
-                print(json.dumps({"to": to, "said": state["message"]}), flush=True)
+            task = wake.message.task
+            match state["step"]:
+                case "ask_stock":
+                    await agent.send(to="@stock-keeper", message=state["message"])
+                case "propose":
+                    await agent.ask(state["message"], to=asker, options=state["options"])
+                case "finish" if task:
+                    await task.done(state["message"])
+                case _:
+                    return
+            print(json.dumps({"step": state["step"], "said": state["message"]}), flush=True)
         finally:
             print(json.dumps({"thinking": False}), flush=True)
 

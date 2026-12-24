@@ -3,7 +3,7 @@ import type { AddressInfo } from 'node:net'
 import { fileURLToPath } from 'node:url'
 import { serve } from '@hono/node-server'
 import { KafkaJS } from '@confluentinc/kafka-javascript'
-import type { Agent, Registration, Wake } from '@agent-board/sdk'
+import type { Agent, Keeper, Registration, Wake } from '@agent-board/sdk'
 import { Conduktor } from '@agent-board/sdk'
 import { api } from '@agent-board/server/api'
 import { approvals } from '@agent-board/server/approvals'
@@ -29,7 +29,7 @@ export async function until<T>(what: string, check: () => T | Promise<T>, timeou
 
 export const freshProject = (name: string) => `p-${name}-${Date.now().toString(36)}`
 
-/** Takes the project off the Gateway and Kafka, so that nothing of it shows up in a board or in Console. */
+/** Takes a virtual cluster off the Gateway and Kafka, so that nothing of it shows up in a board or in Console. */
 export async function discard(project: string) {
   const call = async (method: string, path: string, body?: object) => {
     const response = await fetch(`${gatewayConfig.adminUrl}/gateway/v2${path}`, {
@@ -39,7 +39,8 @@ export async function discard(project: string) {
     if (!response.ok) throw new Error(`${method} ${path} failed: ${await response.text()}`)
     return response
   }
-  for (const name of ['stamp', 'sign', 'verify', 'shape', 'mask']) await call('DELETE', `/interceptor/${project}-${name}`, { vCluster: project })
+  const interceptors: any = await (await call('GET', `/interceptor?vcluster=${project}`)).json()
+  for (const { metadata } of interceptors) if (metadata.scope?.vCluster === project) await call('DELETE', `/interceptor/${metadata.name}`, { vCluster: project })
   const accounts: any = await (await call('GET', '/service-account')).json()
   for (const { metadata } of accounts) if (metadata.vCluster === project) await call('DELETE', '/service-account', metadata)
   await call('DELETE', `/virtual-cluster/${project}`)
@@ -51,13 +52,27 @@ export async function discard(project: string) {
 
 /** A project of its own on the shared stack, and a board that serves it. */
 export async function board(name: string, overrides: object = {}, model = deciderConfig) {
-  const project = freshProject(name)
-  const platform = new Platform(gatewayConfig, { decide: decider(model), prove: approvals(apiConfig.secret).prove }, () => {})
+  const project = freshProject(name), desks = `${project}-desks`, others: string[] = []
+  const platform = new Platform(gatewayConfig, { decide: decider(model), prove: approvals(apiConfig.secret).prove }, () => {}, desks)
   await platform.applyPolicy(policyOf(project, overrides))
   const server = serve({ fetch: api(platform, apiConfig).fetch, port: 0, hostname: '127.0.0.1' })
   await until('the board to listen', () => server.address())
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
-  return { ...client(url, project), platform, stopBoard: async () => { server.close(); await platform.close() }, close: async () => { server.close(); await platform.close(); await discard(project) } }
+  const stopBoard = async () => { server.close(); await platform.close() }
+  return {
+    ...client(url, project), platform, desks, stopBoard,
+    /** Another project on the same board: only a desk can be shared with it. */
+    async other(suffix: string, rules: object = {}) {
+      others.push(`${project}-${suffix}`)
+      await platform.applyPolicy(policyOf(`${project}-${suffix}`, rules))
+      return client(url, `${project}-${suffix}`)
+    },
+    async close() {
+      await stopBoard()
+      const hasDesks = await platform.gateway.hasDesks(desks)
+      for (const cluster of [...(hasDesks ? [desks] : []), ...others, project]) await discard(cluster)
+    },
+  }
 }
 
 export function client(url: string, project: string) {
@@ -86,15 +101,23 @@ export function client(url: string, project: string) {
       },
     })
   }
+  const keepers: Keeper[] = []
   return {
     url, project, operator, enroll, as,
+    /** Creates a desk, and gives its keeper a place behind the counter. */
+    async desk(spec: object): Promise<Keeper> {
+      const { name } = await operator('PUT', '/desks', { kind: 'Desk', spec })
+      const { key } = await operator('POST', '/keys', { desk: name })
+      keepers.push(await new Conduktor({ url, enrollmentKey: key }).desks.open())
+      return keepers.at(-1)!
+    },
     snapshot: () => operator<Snapshot>('GET', `/projects/${project}`),
     async agent(name: string, extra: Partial<Registration> = {}, owner = 'stephane', writes?: string[]) {
       const agent = await new Conduktor({ url, enrollmentKey: await enroll(owner, writes) }).agents.register({ name, project, ...extra })
       agents.push(agent)
       return agent
     },
-    closeAgents: () => Promise.all(agents.map(a => a.close())),
+    closeAgents: () => Promise.all([...agents, ...keepers].map(a => a.close())),
   }
 }
 
@@ -108,7 +131,7 @@ export function recording(agent: Agent) {
 /** The board as its own process, so that it can be killed for real. */
 export async function boardProcess(project: string, port: number) {
   const child = spawn(process.execPath, [fileURLToPath(new URL('../packages/server/src/main.ts', import.meta.url))], {
-    env: { ...process.env, BOARD_PORT: String(port), BOARD_PROJECTS: project }, stdio: ['ignore', 'pipe', 'inherit'],
+    env: { ...process.env, BOARD_PORT: String(port), BOARD_PROJECTS: project, BOARD_DESKS: `${project}-desks` }, stdio: ['ignore', 'pipe', 'inherit'],
   })
   await new Promise<void>((resolve, reject) => {
     child.stdout.on('data', chunk => String(chunk).includes('board:') && resolve())

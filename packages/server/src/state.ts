@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { isPerson } from './people.ts'
-import type { Decision, Handover, HoldReason, LogEntry, Match, Release } from './route.ts'
+import type { Entry } from './register.ts'
+import type { Decision, Handover, HoldReason, LogEntry, Match, Release, Use } from './route.ts'
 
 /**
  * Everything the platform knows about a project, folded from its Kafka topics.
@@ -38,12 +39,46 @@ export type State = {
   corrections: Map<string, { ref: string; by: string; at: number }>
   /** What was written because of something marked as wrong, and the corrections that cover it. */
   resting: Map<string, Set<string>>
+  /** Work that one agent at a time has in hand, by the thread it opened. */
+  tasks: Map<string, Task>
+  /** Requests at desks, by thread. The register of the desk has them as well, with those of the other projects. */
+  entries: Map<string, Entry>
+  /** Deliveries that were given again: how many times, and why the last time. */
+  again: Map<string, { round: number; reasons: string[] }>
   sentAt: Map<string, number[]>
   work: Map<string, Work>
   running: Map<string, Set<string>>
 }
 
 type Mark = { ref: string; by: string; at: number; of: string; rests: string[] }
+
+/**
+ * open: nobody has it. held: `holder` has it, alone. done: its holder said so. closed: a person did, or the task it was a
+ * part of is over.
+ */
+export type Task = {
+  /** Its thread, and the post that opened it. */
+  thread: string
+  ref: string
+  by: string
+  /** The task it is a part of. Whoever has that one is called back when all its parts are over. */
+  parent?: string
+  /** Opened by an agent that has no task: the post it was working on. */
+  on?: string
+  status: 'open' | 'held' | 'done' | 'closed'
+  holder?: string
+  /** Given to this one by name, so it waits for it to come back. */
+  named?: true
+  /** The post that gave it to its holder. */
+  given?: string
+  had: { agent: string; why: 'passed' | 'left' | 'failed' | 'replaced' }[]
+  /** The post that says how it ended. */
+  result?: string
+  /** What the platform already told: that it is over, that nobody takes it, that its holder forgot it. */
+  told?: true
+  orphaned?: true
+  reminded?: true
+}
 
 export type Agent = {
   name: string
@@ -57,13 +92,15 @@ export type Agent = {
   waitsForOthers?: boolean
   /** The only forums it can write in. Without it, all those it can read. */
   writes?: string[]
+  /** It keeps this desk: it reads and writes at its counter, and nowhere else. */
+  desk?: string
   registeredAt: number
   stopped?: { by: string; at: number; reason: string }
 }
-/** Keyed `person:dana`. */
-export type Person = { name: string; since: number }
+/** Keyed `person:dana`. `guest`: only there for a desk they own, and sees its counter and nothing else. */
+export type Person = { name: string; since: number; guest?: true }
 /** What an agent asked a person. When it asked several, the first answer counts. */
-export type Request = { ref: string; from: string; people: string[]; options: string[]; at: number; answer?: { ref: string; by: string; choice: string; at: number } }
+export type Request = { ref: string; from: string; people: string[]; options: string[]; at: number; /** What it was about was withdrawn before anybody answered. */ withdrawn?: true; answer?: { ref: string; by: string; choice: string; at: number } }
 export type Message = { ref: string; forum: string; at: number; sender: string; conversation: string; title?: string; to: string[]; text: string; data: Record<string, unknown> }
 /** mailbox: a person has to answer. told: a person is mentioned, nothing is expected from them. last: comes in once the others are done. */
 export type Delivery = { agent: string; reasons: string[]; mode: 'wake' | 'mailbox' | 'told' | 'last' | 'held' | 'dropped'; held?: HoldReason | 'recipient-stopped' | 'not-a-member'; /** Who had it before, in its group, and left. */ had?: string[] }
@@ -75,6 +112,8 @@ export const ReceiptSchema = z.object({
   error: z.string().max(500).optional(),
   /** The last post of the thread it was given: it read everything up to there. */
   upto: z.string().max(80).optional(),
+  /** Of a post that was given again: which time this is about. */
+  round: z.number().int().optional(),
 })
 export type Receipt = z.infer<typeof ReceiptSchema>
 
@@ -87,7 +126,7 @@ export const MAX_ATTEMPTS = 3
 export const emptyState = (): State => ({
   agents: new Map(), people: new Map(), requests: new Map(), messages: new Map(), decisions: new Map(), threads: new Map(), opened: new Set(), caused: new Map(), unjudged: new Set(), lasts: new Map(),
   pointers: new Map(), seen: new Set(), delivered: new Map(), heard: new Map(),
-  wakes: new Map(), held: new Map(), marks: [], corrections: new Map(), resting: new Map(), sentAt: new Map(), work: new Map(), running: new Map(),
+  wakes: new Map(), held: new Map(), marks: [], corrections: new Map(), resting: new Map(), tasks: new Map(), entries: new Map(), again: new Map(), sentAt: new Map(), work: new Map(), running: new Map(),
 })
 
 export const threadKey = (forum: string, conversation: string) => `${forum}/${conversation}`
@@ -101,9 +140,16 @@ const push = <K, V>(map: Map<K, V[]>, key: K, value: V) => void (map.get(key)?.p
 const include = <K, V>(map: Map<K, Set<V>>, key: K, value: V) => void (map.get(key)?.add(value) ?? map.set(key, new Set([value])))
 
 export function applyRegistry(state: State, { key, value }: RegistryRecord) {
-  if (value.type === 'person') return void state.people.set(key, { name: value.name, since: value.since })
+  if (value.type === 'person') return void state.people.set(key, { name: value.name, since: value.since, guest: value.guest })
   const { type: _, ...agent } = value
   state.agents.set(agent.name, agent)
+}
+
+/** Somebody as the policy knows them: what they may use depends on it. */
+export const memberOf = (state: State, identity: string) => {
+  if (!isPerson(identity)) return state.agents.get(identity)
+  const person = state.people.get(identity)
+  return person && { owner: person.name, guest: person.guest }
 }
 
 const addToMailbox = (state: State, { ref, sender, options = [], at }: Decision, person: string) => {
@@ -147,13 +193,46 @@ function applyDecision(state: State, decision: Decision) {
     for (const agent of tell) state.held.set(deliveryKey(agent, correction), { ref: correction, agent, held: 'correction' })
   }
   if (decision.id && decision.suppressed !== 'duplicate') state.seen.add(`${sender}/${decision.id}`)
+  if (decision.entry) moveEntry(state, decision.entry)
+  if (!decision.suppressed) moveTask(state, decision)
   deliver(state, decision, decision.deliveries, decision.at)
 }
 
-function wake(state: State, ref: string, agent: string, at: number) {
+function moveEntry(state: State, entry: Entry) {
+  state.entries.set(entry.thread, entry)
+  if (entry.status === 'withdrawn') for (const request of state.requests.values()) if (!request.answer && state.decisions.get(request.ref)?.entry?.thread === entry.thread) state.requests.set(request.ref, { ...request, withdrawn: true })
+}
+
+const change = (state: State, task: Task, changes: Partial<Task>) => void state.tasks.set(task.thread, { ...task, ...changes })
+/** The parts of a task, and of those parts. */
+const below = (state: State, thread: string): Task[] => [...state.tasks.values()].filter(t => t.parent === thread).flatMap(t => [t, ...below(state, t.thread)])
+export const isOngoing = (state: State, { status, ref }: Task) => (status === 'open' || status === 'held') && !state.corrections.has(ref)
+
+/** What a post does to the task of its thread. */
+function moveTask(state: State, { ref, sender, forum, conversation, task: opened, handed, done, pass, deliveries }: Decision) {
+  const thread = threadKey(forum, conversation)
+  if (opened) {
+    const holder = deliveries.find(d => !isPerson(d.agent) && (d.mode === 'wake' || d.mode === 'held'))?.agent
+    return void state.tasks.set(thread, { thread, ref, by: sender, ...opened, had: [], ...(holder ? { status: 'held', holder, named: true, given: ref } : { status: 'open' }) })
+  }
+  const task = state.tasks.get(thread)
+  if (!task) return
+  if (handed) return change(state, task, { status: 'held', holder: handed, named: true, given: ref, orphaned: undefined, had: task.holder && task.holder !== handed ? [...task.had, { agent: task.holder, why: 'replaced' }] : task.had })
+  if (pass) return change(state, task, { status: 'open', holder: undefined, named: undefined, had: [...task.had, { agent: sender, why: 'passed' }] })
+  if (done && sender !== task.holder) {
+    // Who gives up a task gives up all its parts with it
+    for (const part of [task, ...below(state, thread)]) if (isOngoing(state, part)) change(state, part, { status: 'closed', result: ref })
+  } else if (done) change(state, task, { status: 'done', result: ref })
+  // A person who comes back to it afterwards wants more of it
+  else if (isPerson(sender) && task.holder && !isOngoing(state, task) && deliveries.some(d => d.agent === task.holder)) change(state, task, { status: 'held', result: undefined, told: undefined })
+}
+
+function wake(state: State, ref: string, agent: string, at: number, isReminder = false) {
   include(state.delivered, agent, ref)
   include(state.heard, agent, ref)
   push(state.wakes, agent, { at, ref })
+  const { forum, conversation } = state.decisions.get(ref)!, task = state.tasks.get(threadKey(forum, conversation))
+  if (task && task.holder === agent && Boolean(task.reminded) !== isReminder) change(state, task, { reminded: isReminder || undefined })
 }
 
 function deliver(state: State, decision: Decision, deliveries: Delivery[], at: number) {
@@ -185,9 +264,21 @@ function applyMatch(state: State, { ref, scores, deliveries, tell, at }: Match) 
   if (tell) for (const agent of tell.agents) state.held.set(deliveryKey(agent, tell.correction), { ref: tell.correction, agent, held: 'correction' })
 }
 
-function applyRelease(state: State, { ref, agent, at, reasons }: Release) {
-  state.held.delete(deliveryKey(agent, ref))
+function applyRelease(state: State, { ref, agent, at, reasons, again, entry }: Release) {
+  const key = deliveryKey(agent, ref)
+  state.held.delete(key)
   const decision = state.decisions.get(ref)!
+  if (entry) moveEntry(state, entry)
+  if (again) {
+    // Receipts and decisions are in two logs: the round says which time a receipt is about, in whatever order they are read
+    state.again.set(key, { round: (state.again.get(key)?.round ?? 0) + 1, reasons })
+    state.work.delete(key)
+    for (const task of state.tasks.values()) {
+      if (reasons.includes('parts') && openerOf(state, task)?.agent === agent && openerOf(state, task)?.on === ref) change(state, task, { told: true })
+      if (reasons.includes('nobody') && openerOf(state, task)?.agent === agent && openerOf(state, task)?.on === ref && task.status === 'open') change(state, task, { orphaned: true })
+    }
+    return wake(state, ref, agent, at, reasons.includes('reminder'))
+  }
   if (isPerson(agent)) return addToMailbox(state, decision, agent)
   const known = decision.deliveries.find(d => d.agent === agent)
   // A correction reaches agents that heard of the matter after it was written, and who comes in last was not there for this post
@@ -196,9 +287,38 @@ function applyRelease(state: State, { ref, agent, at, reasons }: Release) {
   wake(state, ref, agent, at)
 }
 
-function applyHandover(state: State, { ref, from, to, at }: Handover) {
+/** Who is called back about a task, and on which post: whoever has the task it is a part of, or the agent that opened it. */
+export function openerOf(state: State, { by, parent, on }: Task): { agent: string; on: string } | undefined {
+  if (parent) {
+    const { holder, ref } = state.tasks.get(parent)!
+    return holder === undefined ? undefined : { agent: holder, on: ref }
+  }
+  return isPerson(by) || !on ? undefined : { agent: by, on }
+}
+
+/** The task that an agent works for when it has this post in hand: the one of its thread, or of the thread that led there. */
+export function taskFor(state: State, agent: string, ref: string | undefined): Task | undefined {
+  for (let at = ref; at; at = state.decisions.get(at)?.cause?.ref) {
+    const { forum, conversation } = state.decisions.get(at)!, task = state.tasks.get(threadKey(forum, conversation))
+    if (task?.holder === agent && isOngoing(state, task)) return task
+  }
+}
+
+function applyHandover(state: State, { ref, from, to, at, why }: Handover) {
   const decision = state.decisions.get(ref)!
-  state.decisions.set(ref, { ...decision, deliveries: decision.deliveries.map(d => (d.agent === from ? { agent: to, reasons: [...new Set([...d.reasons, 'takeover'])], mode: 'wake', had: [...(d.had ?? []), from] } : d)) })
+  const task = state.tasks.get(threadKey(decision.forum, decision.conversation))
+  if (task) {
+    if (!to) return change(state, task, { status: 'open', holder: undefined, named: undefined, had: [...task.had, { agent: from!, why: why ?? 'left' }] })
+    change(state, task, { status: 'held', holder: to, named: undefined, given: ref, orphaned: undefined, had: from ? [...task.had, { agent: from, why: why ?? 'left' }] : task.had })
+    if (!from) {
+      state.decisions.set(ref, { ...decision, deliveries: [...decision.deliveries, { agent: to, reasons: task.had.length > 0 ? ['task', 'takeover'] : ['task'], mode: 'wake' }] })
+      return wake(state, ref, to, at)
+    }
+  }
+  if (!from || !to) return
+  // It can have been called to the task by a later post
+  if (!decision.deliveries.some(d => d.agent === from)) state.decisions.set(ref, { ...decision, deliveries: [...decision.deliveries, { agent: to, reasons: ['task', 'takeover'], mode: 'wake', had: [from] }] })
+  else state.decisions.set(ref, { ...decision, deliveries: decision.deliveries.map(d => (d.agent === from ? { agent: to, reasons: [...new Set([...d.reasons, 'takeover'])], mode: 'wake', had: [...(d.had ?? []), from] } : d)) })
   state.held.delete(deliveryKey(from, ref))
   state.delivered.get(from)?.delete(ref)
   state.running.get(from)?.delete(ref)
@@ -211,14 +331,16 @@ export function apply(state: State, entry: LogEntry) {
   if (entry.type === 'message') applyDecision(state, entry)
   else if (entry.type === 'match') applyMatch(state, entry)
   else if (entry.type === 'release') applyRelease(state, entry)
+  else if (entry.type === 'use') moveEntry(state, (entry as Use).entry)
   else applyHandover(state, entry)
 }
 
-export function applyReceipt(state: State, agent: string, at: number, { ref, status, error, upto }: Receipt) {
+export function applyReceipt(state: State, agent: string, at: number, { ref, status, error, upto, round = 0 }: Receipt) {
   // The agent comes from the stamped header, so nobody settles somebody else's work
   if (!state.delivered.get(agent)?.has(ref)) return
   const thread = threadOf(state, ref)
   if (upto) hears(state, agent, thread.slice(0, thread.indexOf(upto) + 1))
+  if (round !== (state.again.get(deliveryKey(agent, ref))?.round ?? 0)) return // of a time before: what it read then still counts
   const key = deliveryKey(agent, ref)
   const work = state.work.get(key)
   if (work && work.status !== 'running') return
@@ -232,7 +354,7 @@ export function applyReceipt(state: State, agent: string, at: number, { ref, sta
 }
 
 /** What waits for this person, oldest first. */
-export const openRequests = (state: State, person: string): Request[] => [...state.requests.values()].filter(r => !r.answer && r.people.includes(person))
+export const openRequests = (state: State, person: string): Request[] => [...state.requests.values()].filter(r => !r.answer && !r.withdrawn && r.people.includes(person))
 
 export const wakesInLastHour = (state: State, agent: string, now: number, counts = (_ref: string) => true) =>
   (state.wakes.get(agent) ?? []).filter(({ at, ref }) => at > now - HOUR && counts(ref)).length
@@ -276,7 +398,7 @@ export function outcomeOf(state: State, ref: string, { agent, mode }: Delivery):
   const key = deliveryKey(agent, ref)
   if (mode === 'dropped' || mode === 'told' || mode === 'last') return mode
   if (state.held.has(key)) return state.corrections.has(ref) ? 'withdrawn' : 'held' // nobody is started on something known to be wrong
-  if (mode === 'mailbox' || isPerson(agent)) return state.requests.get(ref)?.answer ? 'answered' : 'asked'
+  if (mode === 'mailbox' || isPerson(agent)) { const request = state.requests.get(ref); return request?.answer ? 'answered' : request?.withdrawn ? 'withdrawn' : 'asked' }
   const work = state.work.get(key)
   if (!work) return isWithdrawn(state, agent, ref) ? 'withdrawn' : 'waiting'
   return work.status === 'running' && work.attempts >= MAX_ATTEMPTS ? 'abandoned' : work.status

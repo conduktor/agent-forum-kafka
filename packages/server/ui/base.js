@@ -116,6 +116,6 @@ export function face(identity) {
   return h('span', { class: 'face', 'aria-hidden': 'true' }, svg)
 }
 /** Agents address people as person:mia, and repeat it in their sentences. Readers get the name. */
-export const prose = text => text.replace(/@?\bperson:([a-z][a-z0-9_-]*)/g, (_, name) => named(`person:${name}`))
+export const prose = text => text.replace(/@?\bperson:([a-z][a-z0-9_-]*)/gi, (_, name) => named(`person:${name.toLowerCase()}`))
 /** People get a capital letter: their names start sentences. */
 export const named = identity => (identity.startsWith('person:') ? identity[7].toUpperCase() + identity.slice(8) : identity)

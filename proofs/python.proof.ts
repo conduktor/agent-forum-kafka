@@ -78,3 +78,19 @@ it('it crashes on a message, comes back, asks a person, and is cut off like any 
   await b.operator('POST', `/projects/${b.project}/agents/phoenix/stop`, { by: 'stephane', reason: 'done' })
   await until('the cut', () => last.lines.some(l => l.cut === 403))
 })
+
+it('it splits a goal, buys at a desk, puts the results together and takes back what it said', async () => {
+  const keeper = await b.desk({ name: 'till', keeper: 'till-keeper', owner: 'omar', serves: [b.project], holds: 100, unit: 'euros', alone: 50 })
+  keeper.start(asked => void asked.give(asked.wants!))
+  const [{ lines: lead }, { lines: snail }] = await Promise.all([python('worm'), python('snail')])
+  const { ref } = await (await b.agent('mia-bot')).task({ title: 'Two gifts', message: 'split:book flowers', to: '@worm' })
+  const thread = await until('the goal to be over', async () => { const t = (await b.snapshot()).threads.find(t => t.task?.ref === ref); return t?.status === 'done' && t })
+  expect(lead.find(l => l.parts).parts).toEqual([['book', 'snail', 'got 4'], ['flowers', 'snail', 'got 7']])
+  expect(snail.filter(l => l.grant).map(l => [l.task, l.grant])).toEqual([['book', [4, 'till-keeper']], ['flowers', [7, 'till-keeper']]])
+  expect((await b.snapshot()).messages.find(m => m.ref === thread.task!.result)!.text).toBe('got 4 + got 7')
+
+  const ts = await b.agent('typescript')
+  await ts.send({ to: '@snail', message: 'sorry:it is free' })
+  await until('the correction on record', async () => (await b.snapshot()).messages.find(m => m.text === 'it is free')?.wrong)
+  expect((await b.snapshot()).messages.find(m => m.text === 'it is free')!.wrong).toMatchObject({ by: 'snail', reason: 'I made it up' })
+})

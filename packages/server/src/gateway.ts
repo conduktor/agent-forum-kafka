@@ -17,7 +17,7 @@ export const ROUTER = 'router'
 export const CONSOLE = 'console'
 export const SENDER_HEADER = 'x-agent'
 export const RECEIVED_HEADER = 'x-received-at'
-export const TOPICS = { receipts: 'receipts', decisions: 'decisions', registry: 'registry' } as const
+export const TOPICS = { receipts: 'receipts', decisions: 'decisions', registry: 'registry', /** Who has what at the desks. Not in a project: in the cluster of the desks. */ register: 'register' } as const
 const FORUM = 'forum.'
 /** A forum is a topic, a thread is a key in it, a post is a record. */
 export const topicOf = (forum: string) => `${FORUM}${forum}`
@@ -76,24 +76,29 @@ export class GatewayAdmin {
   private apply = (path: string, kind: string, metadata: object, spec: object) =>
     this.call('PUT', path, { apiVersion: 'gateway/v2', kind, metadata, spec })
 
-  /** The Gateway holds the list of projects, so the server has nothing of its own to remember. */
-  async projects(): Promise<string[]> {
+  private async clusters(kind: 'project' | 'desks'): Promise<string[]> {
     const clusters: any[] = await this.call('GET', '/virtual-cluster')
-    return clusters.filter(c => c.metadata.labels?.[LABEL] === 'project').map(c => c.metadata.name)
+    return clusters.filter(c => c.metadata.labels?.[LABEL] === kind).map(c => c.metadata.name)
   }
+  /** The Gateway holds the list of projects, so the server has nothing of its own to remember. */
+  projects = () => this.clusters('project')
+  hasDesks = async (cluster: string) => (await this.clusters('desks')).includes(cluster)
 
-  applyAccess = (project: string, access: Access) =>
-    this.apply('/virtual-cluster', 'VirtualCluster', { name: project, labels: { [LABEL]: 'project' } }, {
+  applyAccess = (project: string, access: Access) => this.applyCluster(project, 'project', access)
+  private applyCluster = (name: string, kind: 'project' | 'desks', access: Access) =>
+    this.apply('/virtual-cluster', 'VirtualCluster', { name, labels: { [LABEL]: kind } }, {
       type: 'Standard', aclEnabled: true, aclMode: 'REST_API', acls: projectAcls(access),
     })
 
-  async applyInterceptors(policy: Policy) {
-    const { project } = policy
-    const interceptor = (name: string, pluginClass: string, config: object) =>
-      this.apply('/interceptor', 'Interceptor', { name: `${project}-${name}`, scope: { vCluster: project } }, {
-        pluginClass: `io.conduktor.gateway.interceptor.${pluginClass}`, priority: 10, config,
-      })
-    const { uri, token, secretKeyUri } = this.config.vault
+  /** Where the desks keep their register. No agent has an account here, nor any person. */
+  async applyDesks(cluster: string) {
+    await this.applyCluster(cluster, 'desks', { agents: [], stopped: [], people: [] })
+    await this.applyStamps(cluster)
+  }
+
+  /** Every record says who wrote it, and is signed: one that comes from behind the Gateway is not read. */
+  private async applyStamps(project: string) {
+    const interceptor = this.interceptorIn(project), { uri, token, secretKeyUri } = this.config.vault
     const keyProviderConfig = { vault: { uri, type: 'TOKEN', token } }
     // failOnError: a record the Gateway cannot stamp must be refused, or the sender's own header would go through
     await interceptor('stamp', 'DynamicHeaderInjectionPlugin', {
@@ -102,7 +107,16 @@ export class GatewayAdmin {
     })
     await interceptor('sign', 'integrity.ProduceIntegrityPolicyPlugin', { topic: '.*', secretKeyUri, keyProviderConfig })
     await interceptor('verify', 'integrity.FetchIntegrityPolicyPlugin', { topic: '.*', missingSignaturePolicy: 'SKIP', keyProviderConfig })
+  }
 
+  private interceptorIn = (project: string) => (name: string, pluginClass: string, config: object) =>
+    this.apply('/interceptor', 'Interceptor', { name: `${project}-${name}`, scope: { vCluster: project } }, {
+      pluginClass: `io.conduktor.gateway.interceptor.${pluginClass}`, priority: 10, config,
+    })
+
+  async applyInterceptors(policy: Policy) {
+    const { project } = policy, interceptor = this.interceptorIn(project)
+    await this.applyStamps(project)
     // Reads a field of the message to refuse what is not JSON with an id, before it is in a forum: every reader can rely on it
     await interceptor('shape', 'DynamicHeaderInjectionPlugin', {
       topic: ANY_FORUM, target: 'PRODUCE', overrideIfExists: true, failOnError: true, headers: { 'x-message-id': '{{record.value.id}}' },

@@ -1,14 +1,28 @@
 import { KafkaJS } from '@confluentinc/kafka-javascript'
 import type { GatewayConfig } from './gateway.ts'
-import { forumOf, ROUTER, TOPICS, topicOf } from './gateway.ts'
+import { ROUTER, TOPICS, topicOf } from './gateway.ts'
 
 const PARTITIONS = 6
+type Topic = { topic: string; numPartitions: number; configEntries: { name: string; value: string }[] }
+const forever = [{ name: 'retention.ms', value: '-1' }]
+const compacted = [{ name: 'cleanup.policy', value: 'compact' }]
+
+export const topicsOf = (forums: { name: string }[]): Topic[] => [
+  ...forums.map(({ name }) => ({ topic: topicOf(name), numPartitions: PARTITIONS, configEntries: forever })),
+  { topic: TOPICS.receipts, numPartitions: PARTITIONS, configEntries: forever },
+  { topic: TOPICS.decisions, numPartitions: 1, configEntries: forever },
+  { topic: TOPICS.registry, numPartitions: 1, configEntries: compacted },
+]
+export const DESK_TOPICS: Topic[] = [
+  { topic: TOPICS.register, numPartitions: 1, configEntries: forever },
+  { topic: TOPICS.registry, numPartitions: 1, configEntries: compacted },
+]
 
 export type OutRecord = { topic: string; key: string; value: unknown }
 
 /**
  * The router's only Kafka client. All the records of one batch become visible together or not at all, and a second
- * router started on the same project fences this one.
+ * router started on the same cluster fences this one.
  */
 export class ProjectWriter {
   private readonly kafka: KafkaJS.Kafka
@@ -31,21 +45,15 @@ export class ProjectWriter {
     }
   }
 
-  /** Creates what is missing, since a policy can add a forum at any time, and returns the topics of every forum there ever was. */
-  async ensureTopics(forums: { name: string }[]): Promise<string[]> {
+  /** Creates what is missing, since a policy can add a forum at any time, and returns every topic there is. */
+  async ensure(wanted: Topic[]): Promise<string[]> {
     const admin = this.kafka.admin()
     await admin.connect()
     try {
-      const forever = [{ name: 'retention.ms', value: '-1' }]
       const known = new Set(await admin.listTopics())
-      const topics = [
-        ...forums.map(({ name }) => ({ topic: topicOf(name), numPartitions: PARTITIONS, configEntries: forever })),
-        { topic: TOPICS.receipts, numPartitions: PARTITIONS, configEntries: forever },
-        { topic: TOPICS.decisions, numPartitions: 1, configEntries: forever },
-        { topic: TOPICS.registry, numPartitions: 1, configEntries: [{ name: 'cleanup.policy', value: 'compact' }] },
-      ].filter(({ topic }) => !known.has(topic))
+      const topics = wanted.filter(({ topic }) => !known.has(topic))
       if (topics.length > 0) await admin.createTopics({ topics })
-      return [...new Set([...known, ...topics.map(t => t.topic)])].filter(topic => forumOf(topic) !== undefined)
+      return [...known, ...topics.map(t => t.topic)]
     } finally {
       await admin.disconnect()
     }

@@ -1,11 +1,13 @@
-import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto'
+import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto'
 
-/** What a person decided, for the system that acts on it: it does not have to believe the agent. */
+/** What a person decided, or a desk gave, for the system that acts on it: it does not have to believe the agent. */
 export type Approval = {
   project: string
+  /** decision: a person answered a question, in whatever words it was asked. grant: a desk gave something, and it is counted. */
+  kind: 'decision' | 'grant'
   /** The agent that asked, and the only one that may use it. */
   agent: string
-  /** The post in which the person decided. Good for one use: the system that acts remembers it. */
+  /** The post in which it was decided. Good for one use: the system that acts remembers it. */
   ref: string
   by: string
   choice: string
@@ -29,7 +31,15 @@ export function approvals(secret: string) {
   const key = createPrivateKey({ key: Buffer.concat([PKCS8, createHash('sha256').update(`approvals/${secret}`).digest()]), format: 'der', type: 'pkcs8' })
   const { x } = createPublicKey(key).export({ format: 'jwk' })
   const kid = createHash('sha256').update(x!).digest('base64url').slice(0, 12)
+  const publicKey = createPublicKey(key)
   return {
+    /** One of our own, that is still valid. */
+    check(token: string): { kind: string; aud: string; sub: string; jti: string; by: string; data: Record<string, unknown>; exp: number } | undefined {
+      const [head = '', body = '', signature = ''] = token.split('.')
+      if (!verify(null, Buffer.from(`${head}.${body}`), publicKey, Buffer.from(signature, 'base64url'))) return
+      const claims = JSON.parse(Buffer.from(body, 'base64url').toString())
+      return claims.exp * 1000 > Date.now() ? claims : undefined
+    },
     jwks: { keys: [{ kty: 'OKP', crv: 'Ed25519', alg: 'EdDSA', use: 'sig', kid, x }] },
     prove({ project, agent, ref, at, ...decided }: Approval): string {
       const iat = Math.floor(at / 1000)

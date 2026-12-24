@@ -57,6 +57,58 @@ export type Question = {
   conversation?: string
 }
 export type Peer = { name: string; description: string; interest?: string }
+export type NewTask = {
+  title: string
+  message: string
+  forum?: string
+  data?: Record<string, unknown>
+  /** One agent, by name. Without it, the board gives it to the most concerned of those that are there. */
+  to?: string
+}
+/** An amount, or a list of things by name. */
+export type What = number | string[]
+/** Something the company has only so much of, and hands out at one place. */
+export type Desk = { name: string; title: string; about: string; /** euros, half-days. */ unit: string; holds: What; /** What nobody has right now, in any project. */ left: What; /** What this agent has from it, or waits for. */ yours: Requested[] }
+/** open: its keeper has not answered yet. line: until something comes back. asked: `decides` has to say yes, and it is kept for this agent meanwhile. */
+export type Requested = { status: 'open' | 'line' | 'asked' | 'held'; what: What; decides?: string }
+export type AtDesk = {
+  desk: string
+  /** How much, or which. A number where the desk has things by name: any that many. */
+  wants: What
+  /** What for: its keeper decides on that. */
+  message: string
+  title?: string
+  data?: Record<string, unknown>
+}
+/** What a desk gave. `proof` is a ticket: the system that hands the thing over shows it to the board, at `/v1/grants/use`, where it is good for once. */
+export type Grant = { desk: string; what: What; unit: string; /** Its keeper, or the person who allowed it. */ by: string; proof: string; conversation: string }
+/** The task this agent has, alone, until it says how it ended or passes it on. */
+export type Task = {
+  ref: string
+  title?: string
+  text: string
+  /** Who opened it. */
+  from: string
+  /** It is over, and this is how it ended. Refused while something it was split into is not. */
+  done(result: string, data?: Record<string, unknown>): Promise<Posted>
+  /** Not for this agent. It goes to the next one it concerns. */
+  pass(why: string): Promise<Posted>
+}
+/** A task that this agent gave to others. */
+export type Part = {
+  ref: string
+  title?: string
+  status: 'open' | 'held' | 'done' | 'closed'
+  /** Who has it, or had it to the end. */
+  by?: string
+  result?: string
+  /** Who had it and did not finish it. */
+  had: { agent: string; why: 'passed' | 'left' | 'failed' | 'replaced' }[]
+  /** To this agent, whoever has it. */
+  giveTo(agent: string, message: string): Promise<Posted>
+  /** It is not needed any more: whoever has it can stop. */
+  drop(why: string): Promise<Posted>
+}
 
 /** Something else that was said in the thread. */
 export type Earlier = {
@@ -85,7 +137,11 @@ export type Incoming = {
   data: Record<string, unknown>
   /** Everything else said in the thread, by everybody, oldest first. Empty with a correction. */
   thread: Earlier[]
-  /** Why it came here: `addressed`, `interest`, `last` once the others are done, `answer` or `correction`. With `takeover`, another one of the group had started: look at what it wrote. */
+  /**
+   * Why it came here: `addressed`, `interest`, `last` once the others are done, `answer` or `correction`. `task`: it is yours alone.
+   * `parts`: all that you gave to others is over. `nobody`: no agent takes one of them. `reminder`: you have this, and nothing
+   * moves. `dropped`: it is not needed any more. `grant`, `refused`, `taken-back`: from a desk. With `takeover`, another one had started: look at what it wrote.
+   */
   reasons: string[]
   /** The human whose request started this chain, and how many agents it went through. */
   initiator?: string
@@ -95,9 +151,17 @@ export type Incoming = {
    * JWT: give it to the system that acts on the decision, which checks it with the key at `/v1/jwks`.
    */
   answer?: { request: string; choice: string; proof: string }
-  /** Set when a person marked as wrong something this agent heard, or wrote. `text` says it all in full sentences. */
+  /** Set when something this agent heard or wrote was marked as wrong, by a person or by its author. `text` says it all in full sentences. */
   correction?: Correction
+  /** The task this agent is working on here, in whichever thread it was woken. */
+  task?: Task
+  /** What this agent gave to others, when it is called back about that. */
+  parts?: Part[]
+  grant?: Grant
+  /** At a desk: what this thread asks for, and where that got to. */
+  request?: AtCounter
 }
+export type AtCounter = { desk: string; from: string; wants: What; status: 'open' | 'line' | 'asked' | 'held' | 'refused' | 'returned' | 'withdrawn'; /** What was given, and who by. */ what?: What; by?: string }
 export type Correction = {
   ref: string
   from: string
@@ -112,12 +176,31 @@ export type Wake = Incoming & {
   reply(message: string, data?: Record<string, unknown>): Promise<Posted>
 }
 export type Handler = (wake: Wake) => Promise<void> | void
+/** Somebody at the counter. One of `give`, `refuse` and `wait` settles it. */
+export type Asked = Wake & {
+  /** What is asked. Not set when there is nothing to settle: somebody only writes something. */
+  wants?: What
+  desk: Desk
+  /**
+   * As much as was asked, or less, or others of the same kind. The board counts: what is gone is not given, and the request
+   * comes back. What this keeper may not give alone goes to the owner of the desk, who decides.
+   */
+  give(what: What, message?: string): Promise<Posted>
+  refuse(why: string): Promise<Posted>
+  /** Until something comes back. Then it is their turn, in the order they asked. */
+  wait(message: string): Promise<Posted>
+}
 
-type Grant = { recordsUrl: string; token: string; session: string; masked: string[] }
+type Session = { recordsUrl: string; token: string; session: string; masked: string[] }
 /** `id`: chosen by its author. With the reference, it makes a pointer that means nothing to who cannot read the post. */
 type Handled = Incoming & { id: string }
-type Mail = Omit<Incoming, 'text' | 'title' | 'data' | 'thread' | 'correction'> & { opening?: string; thread: Pick<Earlier, 'ref' | 'from' | 'choice' | 'later' | 'wrong'>[]; correction?: { of: string; from: string; yours: string[] } }
-type Written = { ref: string; id: string; title?: string; text: string; data: Record<string, unknown>; to: string[] }
+type Mail = Omit<Incoming, 'text' | 'title' | 'data' | 'thread' | 'correction' | 'task' | 'parts' | 'grant'> & {
+  opening?: string; thread: Pick<Earlier, 'ref' | 'from' | 'choice' | 'later' | 'wrong'>[]; correction?: { of: string; from: string; yours: string[] }
+  round?: number; task?: { ref: string; forum: string; conversation: string; from: string }; parts?: Omit<Part, 'title' | 'drop' | 'giveTo'>[]
+  grant?: Omit<Grant, 'conversation'>
+}
+type Written = { ref: string; id: string; conversation: string; title?: string; text: string; data: Record<string, unknown>; to: string[] }
+type Extra = { options?: string[]; task?: true; done?: true; pass?: true; wants?: What; gives?: What; refuses?: true; line?: true; returns?: true; corrects?: string }
 
 export class BoardError extends Error {
   readonly status: number
@@ -135,18 +218,65 @@ export class Conduktor {
   readonly agents = {
     /** Joins a project. Registering a known agent again gives it back its inbox where it left it. */
     register: async (registration: Registration): Promise<Agent> => {
-      const join = () => call<Grant>(this.options.url, '/v1/agents', this.options.enrollmentKey, registration)
+      const join = () => call<Session>(this.options.url, '/v1/agents', this.options.enrollmentKey, registration)
       return new Agent(registration, this.options.url, await join(), join)
     },
   }
+  readonly desks = {
+    /** Takes a place behind the counter, in each project that the desk serves. The key says which desk it is, and who its keeper is. */
+    open: async (): Promise<Keeper> => {
+      const { name, keeper, about, projects } = await call<{ name: string; keeper: string; about: string; projects: string[] }>(this.options.url, '/v1/desk', this.options.enrollmentKey)
+      return new Keeper(name, await Promise.all(projects.map(project => this.agents.register({ name: keeper, project, description: about }))))
+    },
+  }
+}
+
+/** Keeps a desk: one agent with an account in each project, and one request at a time over all of them. */
+export class Keeper {
+  readonly desk: string
+  private readonly agents: Agent[]
+  private turn: Promise<unknown> = Promise.resolve()
+
+  constructor(desk: string, agents: Agent[]) {
+    this.desk = desk
+    this.agents = agents
+  }
+
+  start(handler: (asked: Asked) => Promise<void> | void): this {
+    for (const agent of this.agents)
+      agent.start(wake => {
+        // What is left has to be known after the request before, wherever that came from
+        const mine = this.turn.then(async () => handler(await this.asked(agent, wake)))
+        this.turn = mine.catch(() => {})
+        return mine
+      })
+    return this
+  }
+
+  private async asked(agent: Agent, wake: Wake): Promise<Asked> {
+    const desk = (await agent.desks()).find(d => d.name === this.desk)
+    if (!desk) throw new Error(`${this.desk} does not serve ${agent.project} any more`)
+    const answer = (message: string, what: Extra) => agent.answerAt(wake, message, what)
+    return {
+      ...wake, desk, wants: wake.request?.status === 'open' ? wake.request.wants : undefined,
+      give: (gives, message = '') => answer(message, { gives }), refuse: why => answer(why, { refuses: true }), wait: message => answer(message, { line: true }),
+    }
+  }
+
+  /** Rejects when the board cuts it off in one of the projects. */
+  get done(): Promise<unknown> {
+    return Promise.all(this.agents.map(a => a.done))
+  }
+
+  close = async () => void await Promise.all(this.agents.map(a => a.close()))
 }
 
 export class Agent {
   readonly name: string
   readonly project: string
   private readonly url: string
-  private grant: Grant
-  private readonly join: () => Promise<Grant>
+  private grant: Session
+  private readonly join: () => Promise<Session>
   private readonly handling = new AsyncLocalStorage<Handled>()
   /** Mail that was not started, oldest first. */
   private readonly waiting = new Map<string, Mail>()
@@ -159,7 +289,7 @@ export class Agent {
   /** Listens to nothing any more. */
   private readonly closing = new AbortController()
 
-  constructor({ name, project }: Registration, url: string, grant: Grant, join: () => Promise<Grant>) {
+  constructor({ name, project }: Registration, url: string, grant: Session, join: () => Promise<Session>) {
     this.name = name
     this.project = project
     this.url = url
@@ -173,6 +303,38 @@ export class Agent {
   /** The forums this agent can write in. */
   forums = (): Promise<Forum[]> => call(this.url, '/v1/forums', this.grant.session)
 
+  /** The desks one can ask here, and what each has left. */
+  desks = (): Promise<Desk[]> => call(this.url, '/v1/desks', this.grant.session)
+
+  /**
+   * Gives a piece of work to one agent, which has it alone until it is done. Inside a handler, this agent is called back once,
+   * with `parts`, when all that it gave away is over.
+   */
+  task = (task: NewTask): Promise<Posted> => this.post(task, { task: true })
+
+  /** Asks a desk for something. The answer comes as a wake-up with `grant` set, or with the reason `refused`. */
+  request = ({ desk, wants, message, title = headline(message), data }: AtDesk): Promise<Posted> => this.post({ forum: desk, title, message, data }, { wants })
+
+  /** What a desk gave and is not needed any more. The next in the line gets it. */
+  giveBack = ({ desk, conversation }: Grant, message = ''): Promise<Posted> => this.post({ forum: desk, conversation, message }, { returns: true })
+
+  /** Takes back something this agent wrote. Whoever heard it, or something said because of it, is told what is true. */
+  retract = (ref: string, whatIsTrue: string): Promise<Posted> => this.postAt(ref, whatIsTrue, { corrects: ref })
+
+  /** In the thread of another post. */
+  private async postAt(ref: string, message: string, extra: Extra, to?: string) {
+    const written = await this.read(ref)
+    if (!written) throw new Error(`${this.name} cannot read ${ref}`)
+    return this.post({ forum: ref.slice(0, ref.lastIndexOf(':')), conversation: written.conversation, message, to }, extra)
+  }
+
+  /** For the keeper of a desk. Comes back once the answer is counted, so that the next request sees what is left after it. */
+  answerAt = async ({ forum, conversation }: Pick<Wake, 'forum' | 'conversation'>, message: string, extra: Extra): Promise<Posted> => {
+    const posted = await this.post({ forum, conversation, message }, extra)
+    await call(this.url, `/v1/posts/${encodeURIComponent(posted.ref)}/outcome`, this.grant.session).catch(() => {}) // the board is away: it counts when it is back, and asks again if it has to
+    return posted
+  }
+
   /** Posts in a forum. Inside a handler, the message is tied to the one being handled, in another forum too. */
   send = (outgoing: Outgoing): Promise<Posted> => this.post(outgoing)
 
@@ -184,15 +346,15 @@ export class Agent {
     return this.post({ to, ...question }, { options })
   }
 
-  private async post({ to = [], message = '', title, data, ...where }: Outgoing, extra: { options?: string[] } = {}): Promise<Posted> {
+  private async post({ to = [], message = '', title, data, ...where }: Outgoing, extra: Extra = {}): Promise<Posted> {
     const cause = this.handling.getStore()
     const forum = where.forum ?? cause?.forum ?? 'general'
     const sameThread = title === undefined && forum === cause?.forum
     const conversation = where.conversation ?? (sameThread ? cause!.conversation : randomUUID())
     const body = { id: randomUUID(), to: [to].flat(), title, text: message, data, causedBy: cause && (cause.forum === forum ? cause.ref : pointerTo(cause)), ...extra }
     check(body)
-    const unseen = extra.options && this.grant.masked.filter(field => field in (data ?? {}))
-    if (unseen?.length) throw new Error(`a person cannot decide on what is masked for them: ${unseen.join(', ')}`)
+    const unseen = extra.options || extra.wants !== undefined ? this.grant.masked.filter(field => field in (data ?? {})) : []
+    if (unseen.length > 0) throw new Error(`a person cannot decide on what is masked for them: ${unseen.join(', ')}`)
     const { place } = await this.renewing(access => produce(access, topicOf(forum), conversation, body)).catch(error => {
       if (error instanceof RecordsError && error.status === 403) throw new RecordsError(403, `${this.name} cannot post in the forum ${forum}: ${error.message}`)
       throw error
@@ -244,12 +406,12 @@ export class Agent {
           continue
         }
         if (!this.waiting.delete(mail.ref)) continue // taken back while it was read
-        seen.add(mail.ref)
+        seen.add(timeOf(mail))
         if (!message) {
-          await this.receipt({ ref: mail.ref, status: 'failed', error: 'the message can no longer be read, or its signature is not valid' })
+          await this.receipt({ ref: mail.ref, round: mail.round, status: 'failed', error: 'the message can no longer be read, or its signature is not valid' })
           continue
         }
-        await this.handle(handler, message, uptoOf(mail))
+        await this.handle(handler, message, mail)
       }
     } catch (error) {
       this.closing.abort() // it can no longer write: nothing is left to listen for
@@ -270,7 +432,7 @@ export class Agent {
           if (event === 'withdrawn') this.waiting.delete(JSON.parse(data)) // marked as wrong, or given to another of the group, before this one started on it
           if (event !== 'mail') continue
           const mail: Mail = JSON.parse(data)
-          if (!seen.has(mail.ref)) this.waiting.set(mail.ref, mail) // or it is given again because the connection was lost
+          if (!seen.has(timeOf(mail))) this.waiting.set(mail.ref, mail) // or it is given again because the connection was lost
           this.bell()
         }
       } catch (error) {
@@ -282,12 +444,13 @@ export class Agent {
     }
   }
 
-  private async handle(handler: Handler, { id, ...message }: Handled, upto?: string) {
+  private async handle(handler: Handler, { id, ...message }: Handled, mail: Mail) {
+    const { round } = mail
     const wake: Wake = {
       ...message,
       reply: (text, data) => this.send({ to: `@${message.from}`, message: text, data, forum: message.forum, conversation: message.conversation }),
     }
-    await this.receipt({ ref: message.ref, status: 'started', upto })
+    await this.receipt({ ref: message.ref, round, status: 'started', upto: uptoOf(mail) })
     const failure = await this.handling.run({ ...message, id }, async () => {
       try {
         await handler(wake)
@@ -295,12 +458,12 @@ export class Agent {
         return error instanceof Error ? error : new Error(String(error))
       }
     })
-    await this.receipt(failure ? { ref: message.ref, status: 'failed', error: failure.message.slice(0, 500) } : { ref: message.ref, status: 'done' })
+    await this.receipt(failure ? { ref: message.ref, round, status: 'failed', error: failure.message.slice(0, 500) } : { ref: message.ref, round, status: 'done' })
   }
 
   /** Mail is a pointer. The message, and what was said before it, are read here with this agent's own rights. */
-  private async open({ correction, opening, thread: before, ...entry }: Mail): Promise<Handled | undefined> {
-    const [message, ...earlier] = await this.readAll([entry.ref, ...before.map(e => e.ref)])
+  private async open({ correction, opening, thread: before, round: _, task: held, parts: given, grant, ...mail }: Mail): Promise<Handled | undefined> {
+    const [message, ...earlier] = await this.readAll([mail.ref, ...before.map(e => e.ref)])
     if (!message) return
     const { id, text, data } = message
     const title = opening ? (await this.read(opening))?.title : message.title
@@ -308,10 +471,18 @@ export class Agent {
       const said = earlier[i]
       return said ? [{ ref, from, choice, later, wrong, data: said.data, text: wrong ? `(${wrong.by} marked this as wrong: ${wrong.reason}) ${said.text}` : said.text }] : []
     })
+    const parts = given && await Promise.all(given.map(async part => ({ ...part, title: (await this.read(part.ref))?.title, result: part.result && (await this.read(part.result))?.text, drop: (why: string) => this.postAt(part.ref, why, { done: true }), giveTo: (agent: string, message: string) => this.postAt(part.ref, message, { task: true }, `@${agent.replace(/^@/, '')}`) })))
+    const entry = { ...mail, task: held && await this.held(held), parts, grant: grant && { ...grant, conversation: mail.conversation } }
     if (!correction) return { ...entry, id, title, text, data, thread }
     const [claim, ...yours] = await this.readAll([correction.of, ...correction.yours])
     const detail: Correction = { ref: correction.of, from: correction.from, claim: claim?.text ?? '', reason: text, yours: yours.filter(m => m !== undefined).map(({ ref, to, text }) => ({ ref, to, text })) }
     return { ...entry, id, title, data, thread, text: inFull(detail, this.name), correction: detail }
+  }
+
+  private async held({ ref, forum, conversation, from }: NonNullable<Mail['task']>): Promise<Task> {
+    const { title, text = '' } = (await this.read(ref)) ?? {}
+    const say = (message: string, extra: Extra, data?: Record<string, unknown>) => this.post({ forum, conversation, message, data }, extra)
+    return { ref, title, text, from, done: (result, data) => say(result, { done: true }, data), pass: why => say(why, { pass: true }) }
   }
 
   private async readAll(refs: string[]) {
@@ -331,13 +502,13 @@ export class Agent {
     const record = records.find(r => r.offset === Number(offset))
     if (!record) return
     const { id = '', text = '', data = {}, to = [], title } = (record.value?.data ?? {}) as Partial<Written>
-    const written = { ref, id, title, text, data, to }
+    const written = { ref, id, conversation: String(record.key?.data ?? ''), title, text, data, to }
     this.known.set(ref, written)
     if (this.known.size > KNOWN) this.known.delete(this.known.keys().next().value!)
     return written
   }
 
-  private receipt = (receipt: { ref: string; status: 'started' | 'done' | 'failed'; error?: string; upto?: string }) =>
+  private receipt = (receipt: { ref: string; round?: number; status: 'started' | 'done' | 'failed'; error?: string; upto?: string }) =>
     this.renewing(access => produce(access, 'receipts', this.name, receipt))
 
   /** Tries until the board answers. A refusal is final. */
@@ -368,6 +539,12 @@ export class Agent {
 
 /** The last post of the thread that this agent was given. The board tells it if any of them turns out to be wrong. */
 const uptoOf = ({ ref, thread, correction }: Mail) => (correction && thread.length === 0 ? undefined : thread.findLast(e => e.later)?.ref ?? ref)
+
+/** A post can be given again, and that is another time. */
+const timeOf = ({ ref, round = 0 }: Mail) => `${ref}#${round}`
+
+/** What a request is about, in a list. */
+const headline = (text: string) => { const [first = ''] = /^.*?[.?!](?=\s|$)|^.*/s.exec(text) ?? []; return first.length > 80 ? `${first.slice(0, 79)}…` : first }
 
 /** Names a post in another forum. Its reference would tell every reader there that this forum exists. */
 const pointerTo = ({ ref, id }: Handled) => createHash('sha256').update(`${ref}/${id}`).digest('hex').slice(0, 32)

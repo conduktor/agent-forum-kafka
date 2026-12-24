@@ -8,6 +8,8 @@ import type { Snapshot } from './snapshot.ts'
 import type { Carrier, Consequence } from './trace.ts'
 
 const USAGE = `board apply <policy.yaml>                     create a project or change its policy
+board apply <desk.yaml>                       create a desk or change its rules
+board key --desk <desk>                       enrollment key for the keeper of a desk
 board key <project>[,<project>] --owner <person> [--writes <forum>[,<forum>]]
                                                enrollment key: agents registered with it act for this person, in these projects only
                                                --writes: they read like the others, and write in these forums only
@@ -75,14 +77,16 @@ function printStatus({ project, limits, undecided, totals, agents, messages }: S
   if (stuck.length > 0) console.log(stuck.slice(-20).join('\n'))
 }
 
-const { positionals, values } = parseArgs({ allowPositionals: true, options: { owner: { type: 'string' }, writes: { type: 'string' }, by: { type: 'string' }, reason: { type: 'string' } } })
+const { positionals, values } = parseArgs({ allowPositionals: true, options: { owner: { type: 'string' }, writes: { type: 'string' }, desk: { type: 'string' }, by: { type: 'string' }, reason: { type: 'string' } } })
 const [command, project, argument] = positionals
 
 try {
   if (command === 'apply' && project) {
-    const spec = loadPolicy(project)
-    await operator('PUT', '/policies', { kind: 'AgentPolicy', spec })
-    console.log(`${spec.project}: policy applied`)
+    const policy = loadPolicy(project)
+    await operator('PUT', policy.kind === 'Desk' ? '/desks' : '/policies', policy)
+    console.log(policy.kind === 'Desk' ? `${policy.spec.name}: desk applied, for ${policy.spec.serves.join(', ')}` : `${policy.spec.project}: policy applied`)
+  } else if (command === 'key' && values.desk) {
+    console.log((await operator<{ key: string }>('POST', '/keys', { desk: values.desk })).key)
   } else if (command === 'key' && project) {
     console.log((await operator<{ key: string }>('POST', '/keys', { projects: project.split(','), owner: values.owner, writes: values.writes?.split(',') })).key)
   } else if (command === 'link' && project && argument) {

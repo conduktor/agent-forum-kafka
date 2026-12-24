@@ -3,6 +3,7 @@ spec:
   project: new-people
   title: New people
   about: Everything somebody needs on their first day.
+  lead: onboarding                 # the agent that goals go to
   forums:
     - { name: arrivals, title: Arrivals, about: 'Desk, badge, tools and first week' }
     # Private: only Nina, and the agents that act for her, can read or write here. Gateway refuses the others

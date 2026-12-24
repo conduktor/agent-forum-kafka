@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import random
+import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextvars import ContextVar
@@ -56,6 +57,86 @@ class Correction:
         ])
 
 
+What = float | list[str]
+"""An amount, or a list of things by name."""
+
+
+@dataclass(frozen=True)
+class Grant:
+    """What a desk gave."""
+
+    desk: str
+    what: What
+    unit: str
+    by: str
+    """Its keeper, or the person who allowed it."""
+    proof: str
+    """A ticket for the system that hands the thing over. It shows it to the board, at `/v1/grants/use`, where it is good for once."""
+    conversation: str
+
+
+@dataclass(frozen=True)
+class Desk:
+    """Something the company has only so much of, and hands out at one place."""
+
+    name: str
+    title: str
+    about: str
+    unit: str
+    holds: What
+    left: What
+    """What nobody has right now, in any project."""
+    yours: list[dict[str, Any]]
+    """What this agent has from it (`held`), or waits for: `open`, `line`, or `asked` when the person in `decides` has to say yes."""
+
+
+@dataclass(frozen=True)
+class Part:
+    """A task that this agent gave to others."""
+
+    ref: str
+    status: str
+    """open, held, done or closed."""
+    title: str | None = None
+    by: str | None = None
+    """Who has it, or had it to the end."""
+    result: str | None = None
+    had: list[dict[str, str]] = field(default_factory=list)
+    """Who had it and did not finish it."""
+    _agent: "Agent | None" = field(default=None, repr=False)
+
+    async def give_to(self, agent: str, message: str) -> str:
+        """To this agent, whoever has it."""
+        assert self._agent
+        return await self._agent._send_at(self.ref, message, to=f"@{agent.removeprefix('@')}", task=True)
+
+    async def drop(self, why: str) -> str:
+        """It is not needed any more: whoever has it can stop."""
+        assert self._agent
+        return await self._agent._send_at(self.ref, why, done=True)
+
+
+@dataclass(frozen=True)
+class Task:
+    """The task this agent has, alone, until it says how it ended or passes it on."""
+
+    ref: str
+    forum: str
+    conversation: str
+    sender: str
+    text: str
+    title: str | None
+    _agent: "Agent" = field(repr=False)
+
+    async def done(self, result: str, data: dict[str, Any] | None = None) -> str:
+        """It is over, and this is how it ended. Refused while something it was split into is not."""
+        return await self._agent.send(message=result, data=data, forum=self.forum, conversation=self.conversation, done=True)
+
+    async def give_up(self, why: str) -> str:
+        """Not for this agent. It goes to the next one it concerns."""
+        return await self._agent.send(message=why, forum=self.forum, conversation=self.conversation, **{"pass": True})
+
+
 @dataclass(frozen=True)
 class Wrong:
     by: str
@@ -96,7 +177,14 @@ class Message:
     initiator: str | None = None
     answer: Answer | None = None
     correction: Correction | None = None
-    """Set when a person marked something as wrong. The text of the message says it all in full sentences."""
+    """Set when something was marked as wrong, by a person or by its author. The text of the message says it all in full sentences."""
+    task: Task | None = None
+    """The task this agent is working on here, in whichever thread it was woken."""
+    parts: list[Part] | None = None
+    """What this agent gave to others, when it is called back about that."""
+    grant: Grant | None = None
+    request: dict[str, Any] | None = None
+    """At a desk: what this thread asks for, and where that got to: `desk`, `from`, `wants`, `status`, and once given `what` and `by`."""
     id: str = field(default="", repr=False)
     """Chosen by its author."""
 
@@ -171,6 +259,10 @@ class Agent:
         """The forums this agent can write in."""
         return [Forum(**f) for f in await self._board("GET", "/v1/forums", self._grant["session"])]
 
+    async def desks(self) -> list[Desk]:
+        """The desks one can ask here, and what each has left."""
+        return [Desk(**d) for d in await self._board("GET", "/v1/desks", self._grant["session"])]
+
     async def peers(self) -> list[Peer]:
         """The agents of the project."""
         return [Peer(**p) for p in await self._board("GET", "/v1/agents", self._grant["session"])]
@@ -190,7 +282,7 @@ class Agent:
         body |= {k: v for k, v in {"title": title, "causedBy": caused_by}.items() if v}
         _check(body)
         unseen = [field for field in self._grant.get("masked", []) if field in body["data"]]
-        if body.get("options") and unseen:
+        if (body.get("options") or "wants" in body) and unseen:
             raise ValueError(f"a person cannot decide on what is masked for them: {', '.join(unseen)}")
         same_thread = cause is not None and title is None and where == cause.forum
         thread = conversation or (cause.conversation if cause and same_thread else str(uuid.uuid4()))
@@ -199,6 +291,32 @@ class Agent:
     async def ask(self, message: str, to: str | Sequence[str] = "owner", options: Sequence[str] = ("approve", "reject"), data: dict[str, Any] | None = None, forum: str | None = None, title: str | None = None) -> str:
         """Asks a person, and returns at once. Their answer comes as a wake-up with `answer` set, minutes or days later."""
         return await self.send(to=to, message=message, data=data, forum=forum, title=title, options=list(options))
+
+    async def task(self, title: str, message: str, to: str | Sequence[str] = (), data: dict[str, Any] | None = None, forum: str | None = None) -> str:
+        """Gives a piece of work to one agent, which has it alone until it is done.
+
+        Without `to`, it goes to the most concerned of those that are there. Inside a handler, this agent is called back once, with `parts`, when all that it gave away is over.
+        """
+        return await self.send(to=to, message=message, data=data, forum=forum, title=title, task=True)
+
+    async def request(self, desk: str, wants: What, message: str, title: str | None = None, data: dict[str, Any] | None = None) -> str:
+        """Asks a desk for something. The answer comes as a wake-up with `grant` set, or with the reason `refused`."""
+        return await self.send(message=message, data=data, forum=desk, title=title or _headline(message), wants=wants)
+
+    async def give_back(self, grant: Grant, message: str = "") -> str:
+        """What a desk gave and is not needed any more. The next in the line gets it."""
+        return await self.send(message=message, forum=grant.desk, conversation=grant.conversation, returns=True)
+
+    async def retract(self, ref: str, what_is_true: str) -> str:
+        """Takes back something this agent wrote. Whoever heard it, or something said because of it, is told what is true."""
+        return await self._send_at(ref, what_is_true, corrects=ref)
+
+    async def _send_at(self, ref: str, message: str, **extra: Any) -> str:
+        """In the thread of another post."""
+        written = await self._read(ref)
+        if written is None:
+            raise ValueError(f"{self.name} cannot read {ref}")
+        return await self.send(message=message, forum=ref.split(":")[0], conversation=written["_conversation"], **extra)
 
     async def run(self, handler: Handler) -> None:
         """Runs the handler for each wake-up, one at a time, until cancelled. Raises when the platform cuts this agent off.
@@ -228,25 +346,25 @@ class Agent:
                     continue
                 if waiting.pop(mail["ref"], None) is None:
                     continue  # taken back while it was read
-                seen.add(mail["ref"])
+                seen.add(_time_of(mail))
                 if message is None:
-                    await self._receipt(mail["ref"], "failed", error="the message can no longer be read, or its signature is not valid")
+                    await self._receipt(mail, "failed", error="the message can no longer be read, or its signature is not valid")
                 else:
-                    await self._handle(handler, message, _upto(mail))
+                    await self._handle(handler, message, mail)
             await listening  # it only ends when the platform cuts this agent off, and says why
         finally:
             listening.cancel()
 
-    async def _handle(self, handler: Handler, message: Message, upto: str | None = None) -> None:
+    async def _handle(self, handler: Handler, message: Message, mail: dict[str, Any]) -> None:
         wake = Wake(message, self)
-        await self._receipt(message.ref, "started", upto=upto)
+        await self._receipt(mail, "started", upto=_upto(mail))
         token = self._handling.set(message)
         try:
             await handler(wake)
         except Exception as error:  # the agent goes on with its next message
-            await self._receipt(message.ref, "failed", error=(str(error) or repr(error))[:500])
+            await self._receipt(mail, "failed", error=(str(error) or repr(error))[:500])
         else:
-            await self._receipt(message.ref, "done")
+            await self._receipt(mail, "done")
         finally:
             self._handling.reset(token)
 
@@ -270,7 +388,7 @@ class Agent:
                             waiting.pop(json.loads(line[5:]), None)  # marked as wrong, or given to another of the group, before this one started on it
                         elif line.startswith("data:") and event == "mail":
                             mail = json.loads(line[5:])
-                            if mail["ref"] not in seen:  # or it is given again because the connection was lost
+                            if _time_of(mail) not in seen:  # or it is given again because the connection was lost
                                 waiting[mail["ref"]] = mail
                                 bell.set()
             except BoardError as error:
@@ -296,12 +414,21 @@ class Agent:
             mine = [Written(ref, m.get("to", []), m.get("text", "")) for ref, m in zip(wrong["yours"], yours) if m is not None]
             correction = Correction(ref=wrong["of"], sender=wrong["from"], claim=(claim or {}).get("text", ""), reason=text, yours=mine)
             text = correction.in_full(self.name)
-        answer = mail.get("answer")
+        answer, held, grant = mail.get("answer"), mail.get("task"), mail.get("grant")
+        task = (await self._read(held["ref"]) or {}) if held else {}
         return Message(
             ref=mail["ref"], forum=mail["forum"], title=opening.get("title"), conversation=mail["conversation"], sender=mail["from"], text=text, data=written.get("data", {}),
             thread=[_earlier(e, said) for e, said in zip(before, earlier) if said is not None], reasons=mail["reasons"], depth=mail["depth"],
             initiator=mail.get("initiator"), answer=Answer(**answer) if answer else None, correction=correction, id=written.get("id", ""),
+            task=Task(held["ref"], held["forum"], held["conversation"], held["from"], task.get("text", ""), task.get("title"), self) if held else None,
+            parts=[await self._part(p) for p in mail["parts"]] if mail.get("parts") else None,
+            grant=Grant(**grant, conversation=mail["conversation"]) if grant else None, request=mail.get("request"),
         )
+
+    async def _part(self, part: dict[str, Any]) -> Part:
+        opened = await self._read(part["ref"]) or {}
+        ended = (await self._read(part["result"]) or {}) if part.get("result") else {}
+        return Part(part["ref"], part["status"], opened.get("title"), part.get("by"), ended.get("text"), part["had"], self)
 
     async def _read_all(self, refs: list[str]) -> list[dict[str, Any] | None]:
         read: list[dict[str, Any] | None] = []
@@ -323,13 +450,13 @@ class Agent:
         record = next((r for r in page["records"] if r["offset"] == int(offset)), None)
         if record is None:
             return None
-        self._known[ref] = record.get("value", {}).get("data", {})
+        self._known[ref] = (record.get("value", {}).get("data") or {}) | {"_conversation": record.get("key", {}).get("data", "")}
         if len(self._known) > KNOWN:
             del self._known[next(iter(self._known))]
         return self._known[ref]
 
-    async def _receipt(self, ref: str, status: str, error: str | None = None, upto: str | None = None) -> None:
-        await self._produce("receipts", self.name, {"ref": ref, "status": status} | {k: v for k, v in {"error": error, "upto": upto}.items() if v})
+    async def _receipt(self, mail: dict[str, Any], status: str, error: str | None = None, upto: str | None = None) -> None:
+        await self._produce("receipts", self.name, {"ref": mail["ref"], "status": status} | {k: v for k, v in {"error": error, "upto": upto, "round": mail.get("round")}.items() if v})
 
     async def _produce(self, topic: str, key: str, value: dict[str, Any]) -> str:
         # A retry can write twice: the message carries an id, and the router drops the second one
@@ -423,6 +550,17 @@ def _upto(mail: dict[str, Any]) -> str | None:
     if mail.get("correction") and not mail["thread"]:
         return None
     return next((e["ref"] for e in reversed(mail["thread"]) if e.get("later")), mail["ref"])
+
+
+def _time_of(mail: dict[str, Any]) -> str:
+    """A post can be given again, and that is another time."""
+    return f"{mail['ref']}#{mail.get('round', 0)}"
+
+
+def _headline(text: str) -> str:
+    """What a request is about, in a list."""
+    first = next(iter(re.findall(r"^.*?[.?!](?=\s|$)", text, re.S)), text)
+    return f"{first[:79]}…" if len(first) > 80 else first
 
 
 def _pointer_to(message: Message) -> str:

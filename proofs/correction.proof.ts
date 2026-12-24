@@ -100,7 +100,7 @@ it('nobody takes back what somebody else corrected, and its author can', async (
   expect((await b.snapshot()).messages.find(m => m.ref === ref)!.wrong).toBeUndefined()
 })
 
-it('an agent cannot mark anything as wrong, even with its own credentials, nor can somebody unknown', async () => {
+it('an agent cannot mark what others wrote as wrong, even with its own credentials, nor can somebody unknown', async () => {
   const honest = await b.agent('honest')
   const wakes = recording(await b.agent('reader'))
   const { ref } = await honest.send({ to: '@reader', message: 'The door is open' })
@@ -111,9 +111,10 @@ it('an agent cannot mark anything as wrong, even with its own credentials, nor c
     body: JSON.stringify({ key: { type: 'STRING', data: 'c' }, value: { type: 'JSON', data: { id: 'x', to: ['@reader'], corrects: ref, text: 'It is closed' } }, headers: [{ name: 'x-agent', value: Buffer.from('person.dana').toString('base64') }] }),
   })
   expect((await response.json() as any).errorCode).toBe(200)
-  await until('what it wrote', () => wakes.length === 2)
-  expect(wakes[1]).toMatchObject({ from: 'mallory', text: 'It is closed' })
-  expect(wakes[1]!.correction).toBeUndefined()
+  await until('the board to refuse it', async () => (await b.snapshot()).messages.some(m => m.sender === 'mallory' && m.suppressed === 'not-yours'))
+  await honest.send({ to: '@reader', message: 'Still open' })
+  await until('the next message', () => wakes.length === 2)
+  expect(wakes[1], 'nobody heard of it').toMatchObject({ from: 'honest', text: 'Still open' })
   expect((await b.snapshot()).messages.find(m => m.ref === ref)!.wrong).toBeUndefined()
   // A link that is valid, of somebody this project does not know
   const token = sign(apiConfig.secret, { use: 'mailbox', person: 'person:nobody', exp: Date.now() + 60_000 })

@@ -14,7 +14,7 @@
   .wrap { max-width: 1180px; margin: 0 auto; padding: 0 var(--s5) var(--s6); }
   .skip { position: absolute; left: -999px; } .skip:focus { left: var(--s3); top: var(--s3); z-index: 10; padding: var(--s2) var(--s4); background: var(--surface); border-radius: var(--radius); } main:focus { outline: none; }
   /* A link inside a sentence shows without its colour */
-  .muted a, td p a, .said a, dd a, .tree a, #foot a, .note p a, .content .meta a, blockquote a, .author span a { text-decoration: underline; text-decoration-color: rgb(10 107 92 / .35); text-underline-offset: 2px; } .number, .acts a { text-decoration: none !important; }
+  .muted a, .has a, .aid a, .parts li > a, td p a, .said a, dd a, .tree a, #foot a, .note p a, .content .meta a, blockquote a, .author span a { text-decoration: underline; text-decoration-color: rgb(10 107 92 / .35); text-underline-offset: 2px; } .number, .acts a { text-decoration: none !important; }
   #trail { display: flex; padding-bottom: 2px; flex-wrap: wrap; gap: 0 var(--s2); align-items: center; min-height: 44px; font-size: var(--small); } #trail a { padding: 6px 0; } #trail > * + *::before { content: "\203A"; margin-right: var(--s2); color: var(--muted); }
   #lost { display: none; padding: var(--s2) var(--s4); margin-bottom: var(--s3); background: var(--hold-soft); color: var(--hold); border: 1px solid; border-radius: var(--radius); } .lost #lost { display: block; }
 
@@ -28,11 +28,11 @@
   .name { font-weight: 700; font-size: 14px; } tr:not(.new) .name { font-weight: 400; } td p { color: var(--muted); font-size: var(--small); margin-top: 1px; } td .state { margin: 3px var(--s3) 0 0; }
   .last > div > a:first-child { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 250px; }
   .bubble { width: 34px; height: 30px; color: #9fb0a9; } .new .bubble { color: var(--accent); } .person .bubble { color: var(--person); } .bad .bubble { color: var(--bad); }
-  .title a { color: inherit; } .title .crew { align-items: center; } .title .crew .small { margin-left: var(--s2); font-weight: 400; color: var(--on-bar-soft); } .about { padding: var(--s2) var(--s4); color: var(--muted); font-size: 12px; border-bottom: 1px solid var(--line); } .intro { margin-bottom: var(--s4); max-width: 75ch; } td.todo { width: 200px; text-align: right; }
+  .title a { color: inherit; } .title .crew { align-items: center; } .title .crew .small { margin-left: var(--s2); font-weight: 400; color: var(--on-bar-soft); } .about { padding: var(--s2) var(--s4); color: var(--muted); font-size: 12px; border-bottom: 1px solid var(--line); } .intro { margin-bottom: var(--s4); max-width: 75ch; } td.todo { width: 220px; text-align: right; } td.todo .btn { white-space: nowrap; }
   .crew { display: flex; gap: 3px; } .crew .face { width: 24px; height: 24px; font-size: 9px; }
   td.crowd, th.crowd { width: 150px; }
 
-  .heading { margin-bottom: var(--s4); } .heading h2 { font-size: var(--headline); line-height: 1.3; } .legend { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s2); } .legend .bubble { width: 20px; height: 18px; } .legend .person .bubble { color: var(--person); } .legend .bad .bubble { color: var(--bad); } .legend span:not(:first-child) { margin-left: var(--s3); } .legend span { display: inline-flex; }
+  .heading { margin-bottom: var(--s4); } .heading h2 { font-size: var(--headline); line-height: 1.3; } .legend { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s2); } .legend .bubble { width: 20px; height: 18px; } .legend .person .bubble { color: var(--person); } .legend .bad .bubble { color: var(--bad); } .legend { gap: var(--s1) var(--s4); } .legend span { display: inline-flex; gap: var(--s2); align-items: center; }
   .interest { display: block; } .hit { margin-top: var(--s1); max-width: 90ch; } td .state + .state { margin-top: 2px; } td.todo .btn + .btn { margin-top: var(--s1); }
   .tools { display: flex; gap: var(--s2); align-items: center; flex-wrap: wrap; } .tools .grow { flex: 1; }
   .note { padding: var(--s3) var(--s4); border: 1px solid var(--line); border-left: 5px solid var(--accent); border-radius: var(--radius); background: var(--surface); overflow-wrap: anywhere; } .note > strong { display: block; } .note p + p { margin-top: var(--s1); } .note .btn { margin-top: var(--s2); }
@@ -72,12 +72,21 @@
   dialog .actions { display: flex; justify-content: flex-end; gap: var(--s2); margin: var(--s4) 0 calc(-1 * var(--s4)); padding: var(--s3) 0; position: sticky; bottom: 0; background: var(--surface); }
   pre { background: var(--stripe); border: 1px solid var(--line); border-radius: 3px; padding: var(--s3); overflow-x: auto; margin: var(--s2) 0 0; }
 
+  /* How far a goal is, and what is left at a desk */
+  .steps { display: inline-flex; flex-wrap: wrap; gap: 2px var(--s2); align-items: center; font-size: var(--small); font-weight: 400; } .steps > span:first-child { display: inline-flex; gap: 3px; } .steps i { width: 14px; height: 8px; border-radius: 2px; border: 1.5px solid var(--muted); } .steps i.busy { border-color: var(--accent); background: var(--accent-soft); } .steps i.over { border-color: var(--good); background: var(--good); } .steps i.gone { border-style: dashed; }
+  .title .steps i.over { border-color: var(--on-bar); background: var(--on-bar); } .title .steps i { border-color: var(--on-bar-soft); background: none; }
+  .goals + table { border-top: 1px solid var(--line); } .goals td.crowd { font-size: var(--small); }
+  .stock { display: flex; flex-direction: column; gap: 2px; font-size: var(--small); } .stock meter { width: 110px; height: 10px; }
+  .deed { font-size: 14px !important; } .said .deed { color: var(--good); } .parts .state { display: inline-flex; vertical-align: middle; margin-right: 6px; } .note dl { margin-top: var(--s2); } .parts p { color: var(--muted); font-size: 12px; margin: 1px 0 0 22px; } .parts .small { margin-left: 22px; } .parts ul { margin-left: 8px; }
+  fieldset { border: 0; margin: 0; padding: 0; } legend { padding: 0; margin: var(--s3) 0 var(--s1); font-weight: 700; } #askWhat { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); max-height: 180px; overflow: auto; }
+
   #decide:focus { outline: none; }
+  .intro { margin-top: 0; } .title .btn { font-size: var(--small); }
   @media (max-width: 1240px) { header .purpose { display: none; } }
   @media (max-width: 860px) {
     .wrap { padding: 0 var(--s3) var(--s5); } #search { margin-left: 0; width: 100%; } #search input { flex: 1; width: auto; }
     #you label + .link { display: none; } .title .crew .face { display: none; } .panel > .title { flex-wrap: wrap; row-gap: 2px; } .title h2 { flex: 1 1 100%; } #trail { padding: var(--s2) 0; min-height: 0; } header .purpose { display: none; } .narrow, .purpose.narrow { display: block; } .scores { grid-template-columns: 1fr 90px max-content; } .scores .muted { grid-column: 1 / -1; margin-bottom: var(--s2); }
-    td.last:not(.always), th.last, td.crowd, th.crowd { display: none; } td.last.always { width: 130px; } .due td.todo { width: 120px; } td.count, th.count { width: 62px; }
+    td.last:not(.always), th.last:not(.always), td.crowd, th.crowd { display: none; } td.last.always { width: 130px; } .due tr { display: grid; grid-template-columns: 54px 1fr; } .due td { border-top: 0; } .due td.icon { grid-row: 1 / span 2; } .due td.todo { grid-column: 2; width: auto; text-align: left; padding-top: 0; } .title .crew + .btn { margin-left: 0; } td.count, th.count { width: 62px; }
     .post { grid-template-columns: minmax(0, 1fr); } .author { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 2px var(--s3); border-right: 0; border-bottom: 1px solid var(--line); padding: var(--s2) var(--s4); } .author .face { width: 40px; height: 40px; margin: 0; font-size: 14px; }
   }
 </style>
@@ -108,12 +117,27 @@
       <select id="newForum" required></select>
       <label for="subject">Title</label>
       <input id="subject" required maxlength="200" autocomplete="off">
-      <label for="opening">What do you need?</label>
+      <label for="opening" id="openingLabel">What do you need?</label>
       <textarea id="opening" rows="5" required maxlength="20000"></textarea>
       <div id="callNew"></div>
       <p class="muted small" id="watchers"></p>
       <p id="newError" class="state bad" role="alert"></p>
       <div class="actions"><button class="btn" type="button" data-close>Cancel</button><button class="btn person" id="confirmNew">Post the thread</button></div>
+    </div>
+  </form>
+</dialog>
+<dialog id="ask" aria-labelledby="askTitle">
+  <form method="dialog">
+    <h2 id="askTitle"></h2>
+    <div class="inside">
+      <div id="askProjectField"><label for="askProject">For which project?</label><select id="askProject" required></select></div>
+      <label for="askSubject">Title</label>
+      <input id="askSubject" required maxlength="200" autocomplete="off">
+      <fieldset><legend id="askWhatLabel"></legend><div id="askWhat"></div></fieldset>
+      <label for="askWhy">What for? The keeper decides on that.</label>
+      <textarea id="askWhy" rows="3" required maxlength="5000"></textarea>
+      <p id="askError" class="state bad" role="alert"></p>
+      <div class="actions"><button class="btn" type="button" data-close>Cancel</button><button class="btn person" id="confirmAsk">Ask</button></div>
     </div>
   </form>
 </dialog>
