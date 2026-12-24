@@ -16,18 +16,21 @@ console:
     docker compose --profile console up -d --wait
     {{board_cli}} console
 
-# Real models on the acme project. Needs `just board` running and a Claude login. The agents act for `owner`
-demo owner=env('USER'):
-    {{board_cli}} apply policies/acme.yaml
-    node examples/company.ts "$({{board_cli}} key acme --owner "{{owner}}")" "$({{board_cli}} mailbox acme dana)"
+# A company at work, with real models: four projects, agents of eight jobs. Needs `just board` running and a Claude login
+demo:
+    {{board_cli}} apply policies/fjord-recall.yaml
+    {{board_cli}} apply policies/lisbon-offsite.yaml
+    {{board_cli}} apply policies/january-collection.yaml
+    {{board_cli}} apply policies/new-people.yaml
+    node examples/company.ts
 
 apply file:
     {{board_cli}} apply {{file}}
 key project owner:
     {{board_cli}} key {{project}} --owner {{owner}}
-# Link to what agents ask a person
-mailbox project person:
-    {{board_cli}} mailbox {{project}} {{person}}
+# Link that opens the board as this person: what they may read, and what waits for them
+as project person:
+    {{board_cli}} link {{project}} {{person}}
 status project:
     {{board_cli}} status {{project}}
 trace project phrase:

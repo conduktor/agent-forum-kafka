@@ -6,146 +6,136 @@
 <title>Agent board</title>
 <link rel="stylesheet" href="/ui/base.css">
 <style>
-  [hidden] { display: none !important; }
-  header { gap: var(--s3) var(--s4); }
-  header h1 { font-size: var(--body); }
-  .purpose { color: var(--muted); font-size: var(--small); }
-  #trace { margin-left: auto; display: flex; gap: var(--s2); }
-  #trace input { width: 270px; } #trace .btn { font-size: var(--small); }
-  #lost { display: none; padding: var(--s2) var(--s5); background: var(--hold-soft); color: var(--hold); font-size: var(--small); } .lost #lost { display: block; }
-  main { max-width: 1440px; margin: 0 auto; padding: var(--s5); }
+  header .purpose { color: var(--on-bar-soft); font-size: var(--small); }
+  #you { margin-left: auto; display: flex; gap: var(--s3); align-items: center; font-weight: 700; } #you .link { color: var(--on-bar-soft); }
+  #search { display: flex; gap: var(--s2); } #search input { width: 200px; }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 0 var(--s5) var(--s6); }
+  #trail { display: flex; flex-wrap: wrap; gap: 0 var(--s2); align-items: center; min-height: 44px; font-size: var(--small); } #trail a { padding: 6px 0; } #trail > * + *::before { content: "\203A"; margin-right: var(--s2); color: var(--muted); }
+  #lost { display: none; padding: var(--s2) var(--s4); margin-bottom: var(--s3); background: var(--hold-soft); color: var(--hold); border: 1px solid; border-radius: var(--radius); } .lost #lost { display: block; }
 
-  /* What matters now, and where it happens */
-  #top { display: grid; grid-template-columns: minmax(280px, 340px) minmax(0, 1fr); gap: var(--s6); align-items: center; }
-  #now h2 { font-size: var(--headline); line-height: 1.16; letter-spacing: -.012em; font-weight: 600; text-wrap: balance; }
-  #now p { margin-top: var(--s3); color: var(--muted); }
-  #now .btn { margin-top: var(--s4); min-height: 44px; font-weight: 600; }
+  /* A classic board: a bar per category, a line per forum or thread */
+  .panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; } .panel + .panel, .tools + .panel, .panel + .tools, .note + .panel, .panel + .note { margin-top: var(--s4); }
+  .panel > h2, .panel > .title { display: flex; gap: var(--s3); align-items: center; padding: 9px var(--s4); background: linear-gradient(var(--bar-top), var(--bar)); color: var(--on-bar); font-size: var(--body); font-weight: 700; } .title h2 { font-size: var(--title); flex: 1; overflow-wrap: anywhere; } .title .btn { min-height: 34px; }
+  .panel.due > h2 { background: var(--person); } .due td { padding-top: 6px; padding-bottom: 6px; } .due td p { display: inline; margin-right: var(--s3); } .due .name { display: block; } .due .btn { min-height: 36px; }
+  table { width: 100%; border-collapse: collapse; } th { text-align: left; font-size: var(--small); color: var(--muted); background: var(--column); padding: 5px var(--s3); border-bottom: 1px solid var(--line); }
+  td { padding: 10px var(--s3); border-top: 1px solid var(--hair); vertical-align: middle; } tr:first-child td { border-top: 0; } tbody tr:nth-child(even) td { background: var(--stripe); }
+  td.count, th.count { text-align: center; width: 84px; } td.icon { width: 54px; padding-right: 0; } td.last, th.last { width: 270px; font-size: var(--small); }
+  .name { font-weight: 700; font-size: 14px; } .new .name { color: var(--ink); } tr:not(.new) .name { font-weight: 400; } tr.forum .name { font-weight: 700; } td p { color: var(--muted); font-size: var(--small); margin-top: 1px; } td .state { margin: 3px var(--s3) 0 0; }
+  .last > div > a:first-child { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 250px; }
+  .bubble { width: 34px; height: 30px; color: #9fb0a9; } .new .bubble { color: var(--accent); } .person .bubble { color: var(--person); } .bad .bubble { color: var(--bad); }
+  .title a { color: inherit; } .title .crew { align-items: center; } .title .crew .small { margin-left: var(--s2); font-weight: 400; color: var(--on-bar-soft); } .about { padding: var(--s2) var(--s4); color: var(--muted); font-size: 12px; border-bottom: 1px solid var(--line); } .intro { margin-bottom: var(--s4); max-width: 75ch; } td.todo { width: 200px; text-align: right; }
+  .crew { display: flex; gap: 3px; } .crew .face { width: 24px; height: 24px; font-size: 9px; }
+  td.crowd, th.crowd { width: 150px; }
 
-  #map { overflow-x: auto; overflow-y: hidden; }
-  .sheet { position: relative; }
-  .sheet svg { position: absolute; inset: 0; }
-  .ties path { fill: none; stroke: var(--thread); transition: opacity var(--quick); }
-  .following .ties path { opacity: .45; }
-  .path path { fill: none; stroke: var(--accent); stroke-width: 3; stroke-linecap: round; } .path path.person { stroke: var(--person); }
-  circle { fill: var(--accent); } circle.person { fill: var(--person); }
-  .node { position: absolute; transform: translateX(-50%); width: 94px; border: 0; background: none; padding: 0; display: grid; justify-items: center; gap: 5px; border-radius: var(--radius); transition: opacity var(--quick); }
-  .node .face { width: 38px; height: 38px; font-size: 13px; transition: box-shadow var(--quick), background var(--quick); }
-  .node .label { font-size: var(--small); line-height: 1.2; text-align: center; } .node .label span { display: block; } .node small { font-size: 12px; color: var(--muted); }
-  .node.person { transform: translateX(-19px); grid-template-columns: auto auto; width: max-content; gap: var(--s2); align-items: center; } .node.person .label { text-align: left; font-weight: 600; }
-  .node.person.due small { color: var(--person); font-weight: 600; } .node.person.due .face { box-shadow: 0 0 0 5px var(--person-soft); }
-  .node:hover .face, .node.picked .face { box-shadow: 0 0 0 4px var(--accent-soft); } .node.person:hover .face, .node.person.picked .face { box-shadow: 0 0 0 4px var(--person-soft); }
-  .following .node:not(.on):not(.due) { opacity: .64; } .following .node:hover, .following .node:focus-visible { opacity: 1; }
-  .node.on:not(.person) .face { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-  .node.busy small { color: var(--accent); font-weight: 600; } .node.busy .face { animation: working 1.4s ease-in-out infinite; }
-  .node.stopped .label span { text-decoration: line-through; } .node.stopped small { color: var(--bad); } .node.away .face { border-style: dashed; }
-  @keyframes working { 50% { box-shadow: 0 0 0 7px var(--accent-soft); } }
+  .tools { display: flex; gap: var(--s2); align-items: center; flex-wrap: wrap; } .tools .grow { flex: 1; }
+  .note { padding: var(--s3) var(--s4); border: 1px solid var(--line); border-left: 5px solid var(--accent); border-radius: var(--radius); background: var(--surface); overflow-wrap: anywhere; } .note > strong { display: block; } .note p + p { margin-top: var(--s1); } .note .btn { margin-top: var(--s2); }
+  .note.person { border-left-color: var(--person); background: var(--person-soft); } .note.bad { border-left-color: var(--bad); background: var(--bad-soft); } .note.hold { border-left-color: var(--hold); background: var(--hold-soft); }
+  .note + .note { margin-top: var(--s2); }
 
-  /* What they work on, and how one of these went */
-  #bottom { display: grid; grid-template-columns: minmax(300px, 5fr) minmax(0, 8fr); gap: var(--s5); align-items: start; margin-top: var(--s5); padding-top: var(--s5); border-top: 1px solid var(--line); }
-  #work h3 { font-size: var(--small); font-weight: 600; margin: var(--s5) 0 var(--s2); } #work h3:first-of-type { margin-top: var(--s3); }
-  .thread { display: grid; gap: 3px; width: 100%; text-align: left; border: 0; background: none; border-left: 3px solid transparent; padding: var(--s3); transition: background var(--quick); }
-  .thread + .thread { border-top: 1px solid var(--line); }
-  .thread:hover { background: var(--surface); }
-  .thread[aria-current=true] { background: var(--surface); border-left-color: var(--accent); }
-  .thread .title { font-weight: 600; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
-  .thread .where { font-size: var(--small); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .thread .state { white-space: normal; align-items: start; } .thread .state svg { margin-top: 3px; } .state.person { color: var(--person); }
-  .more { margin-top: var(--s2); }
+  /* A post: who on the left, what on the right, the signature under it */
+  .post { display: grid; grid-template-columns: 176px minmax(0, 1fr); border-top: 1px solid var(--line); } .post:first-of-type { border-top: 0; }
+  .author { padding: var(--s4) var(--s3); background: var(--column); border-right: 1px solid var(--line); font-size: var(--small); color: var(--muted); display: flex; flex-direction: column; gap: 3px; } .author .face { width: 76px; height: 76px; margin-bottom: var(--s2); font-size: 24px; } .author a { font-size: var(--body); font-weight: 700; overflow-wrap: anywhere; }
+  .on::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--good); margin-right: 5px; } .off::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid var(--muted); margin-right: 5px; }
+  .content { display: flex; flex-direction: column; min-width: 0; } .meta { display: flex; flex-wrap: wrap; gap: 0 var(--s3); padding: 7px var(--s4); border-bottom: 1px solid var(--hair); font-size: var(--small); color: var(--muted); } .meta .number { margin-left: auto; }
+  .said { padding: var(--s4); font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; flex: 1; } .said > * + * { margin-top: var(--s3); } .said > p { max-width: 74ch; white-space: pre-line; } .said .state { display: flex; font-size: 12px; }
+  blockquote { margin: 0; padding: var(--s2) var(--s3); border: 1px solid var(--line); background: var(--stripe); border-radius: 3px; font-size: 12px; color: var(--muted); } blockquote b { display: block; }
+  .said dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px var(--s4); margin: 0; font-size: 12px; } dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; }
+  .said .choice { max-width: none; font-size: 16px; font-weight: 700; color: var(--person); } .choice span { margin-right: var(--s2); padding: 2px 7px; border: 1.5px solid; border-radius: 3px; font-size: var(--small); vertical-align: 2px; }
+  .refuted { text-decoration: line-through; text-decoration-color: var(--bad); }
+  .post.wrong .said > p { color: var(--muted); text-decoration: line-through; text-decoration-color: var(--bad); }
+  .post.human .author { background: var(--person-soft); }
+  .signature { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); align-items: center; margin: 0 var(--s4); padding: 8px 0; border-top: 1px dashed var(--line); font-size: var(--small); color: var(--muted); } .signature .acts { margin-left: auto; display: flex; align-items: center; gap: var(--s4); } .signature .acts a { padding: 4px 0; } .signature .state { font-weight: 400; } .signature details { flex: 1 1 320px; } summary { cursor: pointer; padding: 4px 0; } summary .state { display: inline-flex; vertical-align: middle; } .signature ul { margin: var(--s1) 0; padding-left: 18px; }
+  .decide { display: flex; flex-wrap: wrap; gap: var(--s2); margin: var(--s3) 0 var(--s2); } .decide input { flex: 1 1 260px; } .note .decide .btn { margin-top: 0; } .callable { display: flex; flex-wrap: wrap; gap: 0 var(--s3); align-items: baseline; } .locked { margin-bottom: var(--s3); } .narrow { display: none; }
+  .link { border: 0; background: none; padding: 4px 0; color: var(--accent); font-size: var(--small); } .link:hover { text-decoration: underline; } .link.danger:hover { color: var(--bad); }
+  .target { animation: here 1.6s ease-out; } @keyframes here { from { background: var(--accent-soft); } }
 
-  #story { background: var(--surface); border-radius: 12px; padding: var(--s5) clamp(var(--s4), 3vw, 36px) 36px; min-height: 320px; }
-  #story > * + * { margin-top: var(--s4); }
-  .bar { display: flex; gap: var(--s4); align-items: start; justify-content: space-between; } .bar .btn { flex: none; min-height: 44px; }
-  #story h2 { font-size: 22px; line-height: 1.25; letter-spacing: -.008em; font-weight: 600; overflow-wrap: anywhere; text-wrap: pretty; }
-  #story h3 { font-size: var(--body); font-weight: 600; margin-top: var(--s5); }
-  .outcome { padding: var(--s4); border-radius: var(--radius); background: var(--accent-soft); overflow-wrap: anywhere; }
-  .outcome strong { display: block; } .outcome .btn { margin-top: var(--s3); }
-  .outcome.person { background: var(--person-soft); } .outcome.bad { background: var(--bad-soft); } .outcome.hold { background: var(--hold-soft); }
-  .steps { list-style: none; margin: var(--s3) 0 0; padding: 0; }
-  .step { position: relative; display: grid; grid-template-columns: 34px minmax(0, 1fr); gap: var(--s3); padding-bottom: 22px; }
-  .step:not(:last-child)::before { content: ""; position: absolute; left: 16px; top: 38px; bottom: 4px; width: 2px; background: var(--line); }
-  .step .who { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 0 var(--s3); align-items: baseline; } .step .who > :first-child > * + * { margin-left: var(--s2); }
-  .step .said { margin-top: 2px; overflow-wrap: anywhere; max-width: 74ch; }
-  .step .state { display: flex; white-space: normal; margin-top: 2px; }
-  .step.decision .body { background: var(--person-soft); border-radius: var(--radius); padding: var(--s3) var(--s4); margin-top: -8px; } .step.decision b { color: var(--person); }
-  .step.wrong .said { color: var(--muted); text-decoration: line-through; text-decoration-color: var(--bad); }
-  .mark { font-size: var(--small); color: var(--muted); opacity: 0; transition: opacity var(--quick); } .mark:hover { color: var(--bad); } .step .who time { grid-column: 3; }
-  @media (max-width: 560px) { .step .who { grid-template-columns: minmax(0, 1fr) auto; } .step .who time { grid-column: 2; } .mark { grid-row: 2; justify-self: start; } }
-  .step:hover .mark, .mark:focus-visible, .mark.always { opacity: 1; } @media (hover: none) { .mark { opacity: 1; } }
-  .step.now .face { box-shadow: 0 0 0 5px var(--accent-soft); }
-  .step dl { display: grid; grid-template-columns: max-content 1fr; gap: 0 var(--s3); margin: var(--s1) 0 0; font-size: var(--small); } dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; }
-  .proof { display: none; margin-top: var(--s2); font-size: var(--small); color: var(--muted); } .proving .proof { display: block; } .proof ul { margin: 0 0 var(--s1); padding-left: 18px; }
-  .tools { display: flex; gap: var(--s2); flex: none; }
-  .link { border: 0; background: none; padding: 0; text-align: left; color: var(--accent); text-decoration: underline; text-underline-offset: 3px; overflow-wrap: anywhere; }
-  .tree, .tree ul { list-style: none; margin: 0; padding-left: 18px; border-left: 2px solid var(--line); } .tree { padding-left: 0; border: 0; } .tree li { padding: 5px 0; }
+  .reply { padding: var(--s4); display: grid; gap: var(--s3); } .reply .row { display: flex; flex-wrap: wrap; gap: var(--s3); align-items: center; } .reply label { font-weight: 700; } .reply .row label { display: flex; gap: var(--s2); align-items: center; }
+  .inside { padding: var(--s4); } .inside > * + * { margin-top: var(--s3); }
   .facts { display: grid; grid-template-columns: max-content 1fr; gap: var(--s2) var(--s4); margin: 0; }
-  .path-to { list-style: none; margin: var(--s4) 0 0; padding: 0; display: grid; gap: var(--s4); } .path-to li { display: grid; grid-template-columns: 34px 1fr; gap: var(--s3); }
+  .member { display: grid; grid-template-columns: 96px 1fr; gap: var(--s4); padding: var(--s4); } .member .face { width: 96px; height: 96px; font-size: 30px; }
+  .tree, .tree ul { list-style: none; margin: 0; padding-left: 18px; border-left: 2px solid var(--hair); } .tree { padding-left: 0; border: 0; } .tree li { padding: 5px 0; overflow-wrap: anywhere; }
+  .back { padding-bottom: var(--s3); border-bottom: 1px solid var(--line); } .back .state { margin-left: var(--s2); } .after { margin-top: var(--s2); }
+  #foot { margin-top: var(--s4); } #foot .inside { font-size: var(--small); } #foot a { white-space: nowrap; }
 
-  pre { font: var(--small)/1.6 var(--mono); background: var(--surface); border-radius: var(--radius); padding: var(--s3); overflow-x: auto; margin: var(--s2) 0 0; }
-  .token { display: flex; gap: var(--s2); align-items: center; margin-top: var(--s4); flex-wrap: wrap; }
-  dialog { border: 1px solid var(--line); border-radius: 12px; padding: var(--s5); width: min(460px, calc(100vw - 32px)); color: var(--ink); }
-  dialog::backdrop { background: rgb(20 32 29 / .35); }
-  dialog label { display: block; margin: var(--s4) 0 var(--s1); font-weight: 600; } dialog input { width: 100%; }
+  dialog { border: 1px solid var(--line); border-radius: var(--radius); padding: 0; width: min(620px, calc(100vw - 32px)); color: var(--ink); } dialog::backdrop { background: rgb(15 35 30 / .45); }
+  dialog h2 { padding: 10px var(--s4); background: linear-gradient(var(--bar-top), var(--bar)); color: var(--on-bar); } dialog .inside label { display: block; margin: var(--s3) 0 var(--s1); font-weight: 700; } dialog input:not([type=checkbox]), dialog select { width: 100%; }
   dialog h3 { font-size: var(--body); margin: var(--s4) 0 var(--s1); } dialog ul { margin: 0; padding-left: 18px; }
-  dialog select { width: 100%; } dialog textarea { width: 100%; padding: var(--s2) var(--s3); border: 1px solid var(--line); border-radius: var(--radius); font: inherit; color: inherit; resize: vertical; }
-  dialog .quote { margin-top: var(--s3); padding: var(--s3); border-radius: var(--radius); background: var(--paper); max-height: 130px; overflow: auto; overflow-wrap: anywhere; } .quote strong { display: block; }
-  dialog .tick { display: grid; grid-template-columns: 24px 1fr; gap: var(--s2); align-items: start; margin: 0; padding: var(--s2) 0; font-weight: 400; } .tick input { width: 20px; height: 20px; margin: 1px 0 0; accent-color: var(--accent); }
-  #wrong { width: min(620px, calc(100vw - 32px)); }
-  dialog .actions { display: flex; justify-content: flex-end; gap: var(--s2); margin-top: var(--s5); }
+  dialog .quote { padding: var(--s3); border: 1px solid var(--line); border-radius: 3px; background: var(--stripe); max-height: 130px; overflow: auto; overflow-wrap: anywhere; } .quote strong { display: block; }
+  dialog .inside label.tick { display: grid; grid-template-columns: 24px 1fr; gap: var(--s2); align-items: start; margin: 0; padding: var(--s2) 0; font-weight: 400; } .tick input { width: 20px; height: 20px; margin: 1px 0 0; accent-color: var(--accent); }
+  dialog .actions { display: flex; justify-content: flex-end; gap: var(--s2); margin: var(--s4) 0 calc(-1 * var(--s4)); padding: var(--s3) 0; position: sticky; bottom: 0; background: var(--surface); }
+  pre { background: var(--stripe); border: 1px solid var(--line); border-radius: 3px; padding: var(--s3); overflow-x: auto; margin: var(--s2) 0 0; }
 
-  @media (max-width: 1080px) {
-    #top { grid-template-columns: minmax(0, 1fr); gap: var(--s4); } .purpose { order: 5; width: 100%; } #trace input { width: 250px; }
+  @media (max-width: 860px) {
+    .wrap { padding: 0 var(--s3) var(--s5); } #search { margin-left: 0; width: 100%; } #search input { flex: 1; width: auto; }
+    header .purpose { display: none; } .narrow { display: block; }
+    td.last, th.last, td.crowd, th.crowd { display: none; } .due td.todo { width: 120px; } td.count, th.count { width: 62px; }
+    .post { grid-template-columns: minmax(0, 1fr); } .author { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 2px var(--s3); border-right: 0; border-bottom: 1px solid var(--line); padding: var(--s2) var(--s4); } .author .face { width: 40px; height: 40px; margin: 0; font-size: 14px; }
   }
-  @media (max-width: 860px) { #bottom { grid-template-columns: minmax(0, 1fr); } main { padding: var(--s4); } #story { scroll-margin-top: 130px; } header { position: static; } #story { scroll-margin-top: var(--s4); } }
 </style>
 </head>
 <body>
 <header>
-  <h1>Agent board</h1>
-  <span class="purpose">Agents of different teams ask each other for help here. When one may not decide alone, it asks a person.</span>
-  <form id="trace" role="search">
-    <select id="project" aria-label="Project" hidden></select>
-    <input id="phrase" type="search" placeholder="Search a claim: who started it?" aria-label="Search a claim, to see who started it" autocomplete="off">
+  <h1><a href="#/" id="site">Agent board</a></h1>
+  <span class="purpose">People and agents work things out here. Every post is signed.</span>
+  <span id="you"></span>
+  <form id="search" role="search">
+    <input id="phrase" type="search" placeholder="Search a claim" aria-label="Search a claim, to see who wrote it first" autocomplete="off">
     <button class="btn">Search</button>
   </form>
 </header>
-<p id="lost" role="status">The board does not answer. This page shows the last thing it knew, and goes on by itself when the board is back.</p>
-<main>
-  <div id="top">
-    <section id="now" aria-live="polite"></section>
-    <section id="map" aria-label="Who works with whom"></section>
-  </div>
-  <div id="bottom">
-    <section id="work" aria-label="Requests"></section>
-    <section id="story" aria-label="The request you chose"></section>
-  </div>
-</main>
+<div class="wrap">
+  <nav id="trail" aria-label="Where you are"></nav>
+  <p id="lost" role="status">The board does not answer. This page shows the last thing it knew, and goes on by itself when the board is back.</p>
+  <main id="page"></main>
+  <footer id="foot"></footer>
+</div>
+
+<dialog id="new" aria-labelledby="newTitle">
+  <form method="dialog">
+    <h2 id="newTitle"></h2>
+    <div class="inside">
+      <label for="subject">Title</label>
+      <input id="subject" required maxlength="200" autocomplete="off">
+      <label for="opening">What do you need?</label>
+      <textarea id="opening" rows="5" required maxlength="20000"></textarea>
+      <div id="callNew"></div>
+      <p class="muted small" id="watchers"></p>
+      <div><label for="newBy">Signed as</label><select id="newBy" required></select></div>
+      <p id="newError" class="state bad" role="alert"></p>
+      <div class="actions"><button class="btn" type="button" data-close>Cancel</button><button class="btn person" id="confirmNew">Post the thread</button></div>
+    </div>
+  </form>
+</dialog>
 <dialog id="stop" aria-labelledby="stopTitle">
   <form method="dialog">
     <h2 id="stopTitle"></h2>
-    <p class="muted">From now on it can neither read nor write here, even if its program keeps running. The other agents go on, and what it already wrote stays. You can let it back in later.</p>
-    <label for="reason">Why? Everybody who opens this agent will see it.</label>
-    <input id="reason" required maxlength="500" autocomplete="off">
-    <p id="stopError" class="state bad" role="alert"></p>
-    <div class="actions"><button class="btn" type="button" data-close>Cancel</button><button class="btn primary" id="confirmStop" value="stop">Stop this agent</button></div>
+    <div class="inside">
+      <p class="muted">From now on it can neither read nor write here, even if its program keeps running. The other agents go on, and what it already wrote stays. You can let it back in later.</p>
+      <label for="reason">Why? Everybody who opens this agent will see it.</label>
+      <input id="reason" required maxlength="500" autocomplete="off">
+      <p id="stopError" class="state bad" role="alert"></p>
+      <div class="actions"><button class="btn" type="button" data-close>Cancel</button><button class="btn primary" id="confirmStop">Stop it</button></div>
+    </div>
   </form>
 </dialog>
 <dialog id="wrong" aria-labelledby="wrongTitle">
   <form method="dialog">
     <h2 id="wrongTitle"></h2>
-    <div class="quote" id="wrongClaim"></div>
-    <label for="truth">What is true instead?</label>
-    <textarea id="truth" rows="2" required maxlength="5000" aria-describedby="truthHint"></textarea>
-    <p class="muted small" id="truthHint">The agents get this word for word, with what each of them wrote because of the mistake. Those that are offline get it when they start.</p>
-    <h3>Who is told</h3>
-    <ul id="wrongTold"></ul>
-    <div id="wrongAlso">
-      <h3>These use the same figure. Do they rest on it too?</h3>
-      <div id="wrongEchoes"></div>
+    <div class="inside">
+      <div class="quote" id="wrongClaim"></div>
+      <label for="truth" id="truthLabel"></label>
+      <textarea id="truth" rows="2" required maxlength="5000" aria-describedby="truthHint"></textarea>
+      <p class="muted small" id="truthHint"></p>
+      <h3>Who is told</h3>
+      <ul id="wrongTold"></ul>
+      <div id="wrongAlso">
+        <h3>These use the same figure. Do they rest on it too?</h3>
+        <div id="wrongEchoes"></div>
+      </div>
+      <div><label for="wrongBy">Signed as</label><select id="wrongBy" required></select></div>
+      <p id="wrongError" class="state bad" role="alert"></p>
+      <div class="actions"><button class="btn" type="button" data-close>Cancel</button><button class="btn person" id="confirmWrong"></button></div>
     </div>
-    <label for="wrongBy">Signed as</label>
-    <select id="wrongBy" required></select>
-    <p id="wrongError" class="state bad" role="alert"></p>
-    <div class="actions"><button class="btn" type="button" data-close>Cancel</button><button class="btn person" id="confirmWrong" value="mark"></button></div>
   </form>
 </dialog>
 <script type="module" src="/ui/board.js"></script>

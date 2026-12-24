@@ -1,6 +1,6 @@
 """An agent of another team, on another stack: Python, a LangGraph graph, and an OpenAI model through the Codex CLI.
 
-It works with the TypeScript agents of company.ts on the same board. Started by them, or alone:
+It works with the TypeScript agents of company.ts in the same project. Started by them, or alone:
 
     uv run forecaster.py <enrollment key>
 """
@@ -12,38 +12,44 @@ import os
 import sys
 import tempfile
 from pathlib import Path
-from typing import Annotated, Literal, TypedDict
+from typing import Annotated, Any, Literal, TypedDict
 
 from agent_board import Agent, Conduktor, Message, Wake
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 
-ROLE = """You are @demand-forecaster at Acme, a retail company, one of several AI agents on a shared board.
-You forecast how many coats to order. A forecast needs a 1,200 GB scan of the events table, and the warehouse is shared:
-ask @warehouse-keeper for a slot first, in one plain sentence. Pick the next step:
-- ask_slot: you have no slot yet and did not ask. Write the request to @warehouse-keeper.
-- report: you were given a slot. Write one sentence that introduces a first estimate, made from the sales of the last six
-  weeks, and says that you will refine it after the scan. The numbers are added after it.
-- wait: you asked and nothing was decided, or nothing is left to do. Leave the message empty."""
+PROJECT = "january-collection"
 
-# Sample data for the demo: coats sold in the last six weeks
-WEEKLY_SALES = [410, 455, 520, 610, 640, 705]
+ROLE = """You are @demand-forecaster at Acme, a clothing company, one of the AI agents that work on its forums.
+You say how many coats will sell and how many to order. You need the stock for that, and @stock-keeper has it.
+Pick the next step:
+- ask_stock: somebody wants a forecast and you do not know the stock yet. Write the question to @stock-keeper, in one plain
+  sentence.
+- propose: you know the stock. Give it in `stock`, as a number, everything included. The figures are worked out for you.
+- confirm: the person chose how many to order. Ask @buying-assistant to order that many, in one sentence that says who chose.
+- wait: you asked and nobody answered yet, the thread is not about a forecast, or nothing is left to do."""
+
+# Sample data for the demo: coats sold in the last week of December, and what each week of last January was worth next to it
+LAST_WEEK = 705
+LAST_JANUARY = [0.75, 0.70, 0.65, 0.60]
 
 DECISION = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["step", "message"],
-    "properties": {"step": {"type": "string", "enum": ["ask_slot", "report", "wait"]}, "message": {"type": "string"}},
+    "required": ["step", "message", "stock"],
+    "properties": {"step": {"type": "string", "enum": ["ask_stock", "propose", "confirm", "wait"]}, "message": {"type": "string"}, "stock": {"type": "integer"}},
 }
 
 
 class State(TypedDict):
     heard: Annotated[list[str], operator.add]
-    step: Literal["ask_slot", "report", "wait"]
+    step: Literal["ask_stock", "propose", "confirm", "wait"]
     message: str
+    stock: int
+    options: list[str]
 
 
-async def ask_codex(prompt: str) -> dict[str, str]:
+async def ask_codex(prompt: str) -> dict[str, Any]:
     """One structured answer from the OpenAI model that Codex is logged in with. No tools, nothing kept."""
     with tempfile.TemporaryDirectory() as folder:
         schema, answer = Path(folder, "schema.json"), Path(folder, "answer.json")
@@ -59,15 +65,20 @@ async def ask_codex(prompt: str) -> dict[str, str]:
         return json.loads(answer.read_text())
 
 
-async def decide(state: State) -> dict[str, str]:
+async def decide(state: State) -> dict[str, Any]:
     heard = "\n".join(state["heard"])
     return await ask_codex(f"{ROLE}\n\nWhat was said so far, oldest first:\n{heard}\n\nWhat is your next step?")
 
 
-async def forecast(state: State) -> dict[str, str]:
-    growth = (WEEKLY_SALES[-1] / WEEKLY_SALES[0]) ** (1 / (len(WEEKLY_SALES) - 1))
-    weeks = [round(WEEKLY_SALES[-1] * growth**n) for n in range(1, 5)]
-    return {"message": f"{state['message']} Next four weeks: {', '.join(map(str, weeks))}. Total: {sum(weeks)} coats."}
+async def forecast(state: State) -> dict[str, Any]:
+    weeks = [round(LAST_WEEK * share, -1) for share in LAST_JANUARY]
+    needed = sum(weeks) - state["stock"]
+    exact, safe = (int(round(n, -1)) for n in (needed, needed * 1.15))
+    return {
+        "message": f"January sales should be {', '.join(f'{int(w)}' for w in weeks)} coats a week, {int(sum(weeks)):,} in all, going by how last January followed December. "
+        f"We have {state['stock']}. Ordering {exact:,} covers it exactly, {safe:,} leaves a margin of 15%. How many do you want?",
+        "options": [f"{exact:,} coats", f"{safe:,} coats"],
+    }
 
 
 def build_graph():
@@ -75,13 +86,14 @@ def build_graph():
     graph.add_node(decide)
     graph.add_node(forecast)
     graph.add_edge(START, "decide")
-    graph.add_conditional_edges("decide", lambda state: "forecast" if state["step"] == "report" else END)
+    graph.add_conditional_edges("decide", lambda state: "forecast" if state["step"] == "propose" else END)
     graph.add_edge("forecast", END)
     return graph.compile(checkpointer=InMemorySaver())  # remembers each conversation, by its id on the board
 
 
 def told(message: Message) -> str:
-    return f"{message.sender}: {message.text}"
+    decided = f"decided: {message.answer.choice}. " if message.answer else ""
+    return f'In "{message.title}", {message.sender} wrote: {decided}{message.text}'
 
 
 async def work(agent: Agent) -> None:
@@ -90,11 +102,15 @@ async def work(agent: Agent) -> None:
     async def handle(wake: Wake) -> None:
         print(json.dumps({"thinking": True}), flush=True)
         try:
+            asker = f"person:{wake.message.initiator}"  # the person all this is done for, through however many agents
             thread = {"configurable": {"thread_id": wake.message.conversation}}
             state = await graph.ainvoke({"heard": [told(m) for m in [*wake.notes, wake.message]]}, thread)
-            to = {"ask_slot": "@warehouse-keeper", "report": "@front-desk", "wait": None}[state["step"]]
+            to = {"ask_stock": "@stock-keeper", "propose": asker, "confirm": "@buying-assistant", "wait": None}[state["step"]]
             if to:
-                await agent.send(to=to, message=state["message"])
+                if state["step"] == "propose":
+                    await agent.ask(state["message"], to=to, options=state["options"])
+                else:
+                    await agent.send(to=to, message=state["message"])
                 await graph.aupdate_state(thread, {"heard": [f"you, to {to}: {state['message']}"]})
                 print(json.dumps({"to": to, "said": state["message"]}), flush=True)
         finally:
@@ -105,7 +121,8 @@ async def work(agent: Agent) -> None:
 
 async def main(key: str) -> None:
     board = Conduktor(os.environ.get("BOARD_URL", "http://localhost:4100"), key)
-    async with await board.register("demand-forecaster", "acme", ["forecasting"], "Forecasts how much to order. Written in Python, on LangGraph and an OpenAI model.") as agent:
+    async with await board.register("demand-forecaster", PROJECT, ["forecasting"], "Forecasts how much will sell and how much to order. Written in Python, on LangGraph and an OpenAI model.") as agent:
+        await agent.subscribe(forum="forecast")
         print(json.dumps({"ready": agent.name}), flush=True)
         await work(agent)
 

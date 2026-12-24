@@ -1,48 +1,76 @@
+import { nameOf } from './people.ts'
+import { mayUse, titleOf } from './policy.ts'
 import type { Project } from './project.ts'
+import type { Message } from './state.ts'
+import { decisionsIn, viewOf } from './trace.ts'
 import { threadsOf } from './threads.ts'
-import { openRequests, outcomeOf, restsOn, spentToday, wakesInLastHour, wrongOf } from './state.ts'
+import { openRequests, outcomeOf, restsOn, spentToday, spentTodayOn, wakesInLastHour, wrongOf } from './state.ts'
 
 const MESSAGES = 1000
-const THREADS = 100
+const THREADS = 300
 
-/** What an operator sees of a project: the last messages, and for each recipient what was decided and what came of it. */
-export function snapshot({ name, policy, state, connected }: Project) {
+/**
+ * What the board shows of a project: the last messages, and for each recipient what was decided and what came of it.
+ * `person`: what this one may read. Nothing of the other forums shows, neither their names nor in any count.
+ */
+export function snapshot({ name, policy, state, connected }: Project, person?: string) {
+  const sees = (forum: string) => person === undefined || mayUse(policy, forum, nameOf(person))
+  const seesPost = (ref: string | undefined) => ref !== undefined && sees(state.decisions.get(ref)?.forum ?? '')
+  const shown = (ref: string | undefined) => (seesPost(ref) ? ref : undefined)
   const now = Date.now()
   const outcomes = new Map<string, number>()
-  const messages = [...state.decisions.values()].slice(-MESSAGES).map(decision => ({
+  const view = person ? viewOf(state, sees) : undefined
+  const mayKnow = (ref: string, agent: string) => !view || (seesPost(ref) && view.got(ref, agent))
+  const decisions = decisionsIn(state, view)
+  const forums = policy.forums.filter(f => sees(f.name))
+  const threads = threadsOf(state, agent => connected.has(agent), view).filter(t => forums.some(f => f.name === t.forum))
+  // The last posts, and those of the threads where somebody has to decide, however old
+  const due = new Set(threads.filter(t => t.status === 'person').flatMap(t => t.refs))
+  const messages = decisions.filter((d, i) => i >= decisions.length - MESSAGES || due.has(d.ref)).map(({ root: _, missed: __, ...decision }) => ({
     ...decision,
+    // Where it comes from, unless that is in a forum this person cannot read
+    ...(decision.cause && !seesPost(decision.cause.ref) ? { cause: undefined, depth: 0, initiator: state.agents.get(decision.sender)?.owner } : {}),
+    correction: decision.correction && { of: decision.correction.of, rests: decision.correction.rests.filter(seesPost) },
     ...pick(state.messages.get(decision.ref)),
     wrong: wrongOf(state, decision.ref),
-    restsOn: restsOn(state, decision.ref),
+    restsOn: shown(restsOn(state, decision.ref)),
     deliveries: decision.deliveries.map(delivery => {
       const work = state.work.get(`${delivery.agent}/${decision.ref}`)
       const answer = state.requests.get(decision.ref)?.answer
       return { ...delivery, choice: delivery.mode === 'mailbox' ? answer?.choice : undefined, outcome: outcomeOf(state, decision.ref, delivery), attempts: work?.attempts ?? 0, usd: work?.usd ?? 0, error: work?.error }
     }),
   }))
+  const posts = Map.groupBy(decisions.filter(d => !d.suppressed && forums.some(f => f.name === d.forum)), d => d.forum)
   for (const { deliveries } of messages) for (const { agent, outcome } of deliveries) if (outcome === 'waiting') outcomes.set(agent, (outcomes.get(agent) ?? 0) + 1)
   return {
     project: name,
-    policy,
-    spentTodayUSD: spentToday(state, now),
-    totals: { messages: state.decisions.size, agents: state.agents.size },
+    title: titleOf({ title: policy.title, name }),
+    about: policy.about,
+    limits: policy.inference,
+    spentTodayUSD: person ? spentTodayOn(state, decisions, now) : spentToday(state, now),
+    totals: { messages: [...posts.values()].reduce((n, some) => n + some.length, 0), agents: state.agents.size, threads: threads.length },
+    forums: forums.map(forum => ({
+      ...forum, title: titleOf(forum),
+      posts: posts.get(forum.name)?.length ?? 0, threads: new Set(posts.get(forum.name)?.map(d => d.conversation)).size,
+    })),
     agents: [...state.agents.values()].map(agent => ({
       ...agent,
       connected: connected.has(agent.name),
-      wakesLastHour: wakesInLastHour(state, agent.name, now),
+      wakesLastHour: wakesInLastHour(state, agent.name, now, ref => mayKnow(ref, agent.name)),
       waiting: outcomes.get(agent.name) ?? 0,
-      running: state.running.get(agent.name)?.size ?? 0,
-      subscriptions: [...state.subscriptions.values()].filter(s => s.agent === agent.name),
+      running: [...(state.running.get(agent.name) ?? [])].filter(ref => mayKnow(ref, agent.name)).length,
+      subscriptions: [...state.subscriptions.values()].filter(s => s.agent === agent.name && (!s.forum || sees(s.forum))),
+      posts: messages.filter(m => m.sender === agent.name).length,
     })),
     people: [...state.people].map(([person, { name }]) => ({
-      person, name, waiting: openRequests(state, person).length, answered: [...state.requests.values()].filter(r => r.answer?.by === person).length,
+      person, name, waiting: openRequests(state, person).filter(r => mayUse(policy, state.decisions.get(r.ref)!.forum, name) && seesPost(r.ref)).length, answered: [...state.requests.values()].filter(r => r.answer?.by === person && seesPost(r.ref)).length,
+      posts: messages.filter(m => m.sender === person).length,
     })),
-    threads: threadsOf(state, agent => connected.has(agent)).slice(0, THREADS),
+    threads: threads.filter((t, i) => i < THREADS || t.status === 'person').map(t => ({ ...t, restsOn: shown(t.restsOn) })),
     messages,
   }
 }
 
-const pick = (message?: { at: number; to: string[]; text: string; data: object }) =>
-  message ? { sentAt: message.at, to: message.to, text: message.text, data: message.data } : {}
+const pick = (message?: Message) => message ? { sentAt: message.at, title: message.title, to: message.to, text: message.text, data: message.data } : {}
 
 export type Snapshot = ReturnType<typeof snapshot>

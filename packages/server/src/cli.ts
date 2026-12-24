@@ -7,11 +7,12 @@ import type { Snapshot } from './snapshot.ts'
 import type { Carrier, Consequence } from './trace.ts'
 
 const USAGE = `board apply <policy.yaml>                     create a project or change its policy
-board key <project> --owner <person>           enrollment key: agents registered with it act for this person
-board mailbox <project> <person>               link to what agents ask this person
+board key <project>[,<project>] --owner <person>
+                                               enrollment key: agents registered with it act for this person, in these projects only
+board link <project> <person>                  opens the board as this person
 board status <project>                         agents, budgets, and messages that did not go through
 board trace <project> "<phrase>"               who wrote a phrase first, and who got it from whom
-board trace <project> <message>                everything said because of a message, e.g. 3-0
+board trace <project> <message>                everything said because of a message, e.g. legal:3-0
 board wrong <project> <message> --by <person> --reason <what is true>
                                                mark a message as wrong: every agent that heard it, or what came of it, is told
 board stop <project> <agent> --reason <why>    cut an agent off at the Gateway
@@ -52,8 +53,7 @@ function printConsequences({ ref, agent, to, at, text, event, next }: Consequenc
   })
 }
 
-function printStatus({ project, policy, spentTodayUSD, totals, agents, messages }: Snapshot) {
-  const { inference } = policy
+function printStatus({ project, limits: inference, spentTodayUSD, totals, agents, messages }: Snapshot) {
   console.log(`${project}: ${totals.messages} messages, $${spentTodayUSD.toFixed(4)} of $${inference.dailyBudgetUSD} spent today\n`)
   console.table(
     Object.fromEntries(
@@ -77,16 +77,16 @@ try {
     await operator('PUT', '/policies', { kind: 'AgentPolicy', spec })
     console.log(`${spec.project}: policy applied`)
   } else if (command === 'key' && project) {
-    console.log((await operator<{ key: string }>('POST', '/keys', { projects: [project], owner: values.owner })).key)
-  } else if (command === 'mailbox' && project && argument) {
-    console.log(boardUrl + (await operator<{ path: string }>('POST', `/projects/${project}/people/${argument}/mailbox`)).path)
+    console.log((await operator<{ key: string }>('POST', '/keys', { projects: project.split(','), owner: values.owner })).key)
+  } else if (command === 'link' && project && argument) {
+    console.log(boardUrl + (await operator<{ path: string }>('POST', `/projects/${project}/people/${argument}/link`)).path)
   } else if (command === 'console') {
     const projects = await operator<string[]>('GET', '/projects')
     await showInConsole(await Promise.all(projects.map(async name => ({ name, ...(await operator<{ user: string; token: string }>('POST', `/projects/${name}/console-access`)) }))))
     console.log(`${consoleConfig.url}\n${consoleConfig.email} / ${consoleConfig.password}`)
   } else if (command === 'status' && project) {
     printStatus(await operator('GET', `/projects/${project}`))
-  } else if (command === 'trace' && project && /^\d+-\d+$/.test(argument ?? '')) {
+  } else if (command === 'trace' && project && /^[a-z0-9-]+:\d+-\d+$/.test(argument ?? '')) {
     const { chain, consequences } = await operator<{ chain: string[]; consequences: Consequence }>('GET', `/projects/${project}/messages/${argument}`)
     if (chain.length > 1) console.log(`caused by ${chain.slice(0, -1).join(' → ')}`)
     printConsequences(consequences)
@@ -95,8 +95,9 @@ try {
     if (carriers.length === 0) console.log('nobody said that')
     else printCarriers(carriers)
   } else if (command === 'wrong' && project && argument && values.by && values.reason) {
-    const { told } = await operator<{ told: string[] }>('POST', `/projects/${project}/messages/${argument}/wrong`, { by: values.by, reason: values.reason })
+    const { told, untold } = await operator<{ told: string[]; untold: string[] }>('POST', `/projects/${project}/messages/${argument}/wrong`, { by: values.by, reason: values.reason })
     console.log(`marked as wrong. Told: ${told.join(', ')}`)
+    if (untold.length > 0) console.log(`Heard it and may not read this forum, so not told: ${untold.join(', ')}`)
   } else if (command === 'stop' && project && argument && values.reason) {
     await operator('POST', `/projects/${project}/agents/${argument}/stop`, { by: process.env.USER ?? 'operator', reason: values.reason })
     console.log(`${argument}: refused by the Gateway from now on`)

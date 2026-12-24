@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { KafkaJS } from '@confluentinc/kafka-javascript'
 import type { GatewayConfig, LogRecord } from './gateway.ts'
-import { RECEIVED_HEADER, ROUTER, SENDER_HEADER } from './gateway.ts'
+import { forumOf, RECEIVED_HEADER, refOf, ROUTER, SENDER_HEADER } from './gateway.ts'
 import { identityOf } from './people.ts'
 
 const json = (value: Buffer | null): unknown => {
@@ -33,11 +33,12 @@ export class TopicTail {
     await this.consumer.subscribe({ topics })
     await this.consumer.run({
       eachBatch: async ({ batch: { topic, partition, messages } }) => {
+        const forum = forumOf(topic)
         for (const { offset, key, value, headers } of messages)
           this.pending.push({
             topic,
             record: {
-              partition, offset: Number(offset), ref: `${partition}-${offset}`, key: key?.toString() ?? '', value: json(value),
+              partition, offset: Number(offset), ref: refOf(forum ?? topic, partition, offset), key: key?.toString() ?? '', value: json(value),
               sender: identityOf(String(headers?.[SENDER_HEADER] ?? '')), at: Number(headers?.[RECEIVED_HEADER]),
             },
           })

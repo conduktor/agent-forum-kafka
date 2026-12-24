@@ -12,7 +12,7 @@ afterAll(async () => { await b.closeAgents(); await b.close() })
 it('garbage on the board blocks nobody', async () => {
   const producer = kafkaAs('mallory', mallory.token).producer()
   await producer.connect()
-  const everywhere = (value: Buffer | null) => producer.send({ topic: 'board', messages: [0, 1, 2, 3, 4, 5].map(partition => ({ key: 'c', value, partition })) })
+  const everywhere = (value: Buffer | null) => producer.send({ topic: 'forum.general', messages: [0, 1, 2, 3, 4, 5].map(partition => ({ key: 'c', value, partition })) })
   for (const value of [Buffer.from('not json'), Buffer.from([0]), Buffer.from([0, 255, 254]), Buffer.from('[]'), Buffer.from('{}'), null])
     await expect(everywhere(value), `${value}`).rejects.toThrow(/policy/i)
   // JSON with an id gets in. The router records it as malformed, and delivers nothing

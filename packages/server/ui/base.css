@@ -1,46 +1,50 @@
-@font-face { font-family: "Instrument Sans"; src: url("/ui/font.woff2") format("woff2-variations"); font-weight: 400 700; font-display: swap; }
 :root {
   color-scheme: light;
-  --ink: #14201d; --muted: #55625d; --line: #d9dfdc; --paper: #f4f6f5; --surface: #ffffff;
+  --ink: #17231f; --muted: #54625c; --line: #c5d0cb; --hair: #dfe6e3; --page: #e6ece9; --surface: #ffffff; --stripe: #f4f8f6; --column: #eaf1ee;
+  --bar: #0f5a4d; --bar-top: #19705f; --on-bar: #ffffff; --on-bar-soft: #cfe6df;
   --accent: #0a6b5c; --accent-soft: #dcefeb; --on-accent: #ffffff;
-  /* Kept for people: wherever this colour is, a human decided or has to */
+  /* Kept for people: wherever this colour is, a human wrote, decided or has to */
   --person: #4a3fc4; --person-soft: #ebe9fb;
-  --good: #1c6e3a; --hold: #855200; --hold-soft: #fdf3e0; --bad: #a8261c; --bad-soft: #fcebe9; --thread: #bcc8c3;
+  --good: #1c6e3a; --hold: #855200; --hold-soft: #fdf3e0; --bad: #a8261c; --bad-soft: #fcebe9;
+  /* Faces of agents: one each, picked from its name */
+  --f0: #0a6b5c; --f1: #9a4a12; --f2: #1d5f94; --f3: #8a2f5c; --f4: #5b6a14; --f5: #7a4fa0; --f6: #a33b2d; --f7: #2d6f7f; --f8: #8a6d00; --f9: #44546a;
   --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 24px; --s6: 40px;
-  --small: 13px; --body: 15px; --title: 18px; --headline: 31px;
-  --radius: 8px; --quick: 180ms ease-out;
+  --small: 12px; --body: 13px; --title: 15px; --headline: 20px;
+  --radius: 5px; --quick: 160ms ease-out;
   --mono: ui-monospace, "SF Mono", Menlo, monospace;
 }
 * { box-sizing: border-box; }
-body { margin: 0; font: var(--body)/1.5 "Instrument Sans", ui-sans-serif, system-ui, sans-serif; color: var(--ink); background: var(--paper); }
-button, input, select { font: inherit; color: inherit; }
+[hidden] { display: none !important; }
+body { margin: 0; font: var(--body)/1.55 Verdana, "DejaVu Sans", Tahoma, Geneva, sans-serif; color: var(--ink); background: var(--page); }
+button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; touch-action: manipulation; }
 :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
 h1, h2, h3, p { margin: 0; }
 h2 { font-size: var(--title); }
+a { color: var(--accent); text-decoration: none; } a:hover { text-decoration: underline; }
 .muted { color: var(--muted); } .small { font-size: var(--small); } .num { font-variant-numeric: tabular-nums; }
-code { font-family: var(--mono); font-size: .92em; }
+code, pre { font-family: var(--mono); font-size: .95em; }
 
-header { position: sticky; top: 0; z-index: 10; display: flex; gap: var(--s4); align-items: center; flex-wrap: wrap; padding: var(--s3) var(--s5); background: var(--surface); border-bottom: 1px solid var(--line); }
-header h1 { font-size: var(--title); }
-select, input { height: 40px; padding: 0 var(--s3); border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+header { display: flex; gap: var(--s4); align-items: center; flex-wrap: wrap; padding: var(--s3) var(--s5); background: linear-gradient(var(--bar-top), var(--bar)); color: var(--on-bar); }
+header h1 { font-size: var(--headline); letter-spacing: -.01em; } header a { color: inherit; }
+header .state, header .state.good, header .state.hold { color: var(--on-bar); }
+input, select, textarea { padding: 0 var(--s3); border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); color: var(--ink); }
+input, select { height: 40px; } textarea { padding: var(--s2) var(--s3); width: 100%; resize: vertical; }
 
-.btn { min-height: 40px; padding: 0 var(--s4); border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); transition: background var(--quick), border-color var(--quick); }
-.btn:hover { border-color: var(--muted); } .btn:active { background: var(--paper); }
+.btn { display: inline-flex; align-items: center; justify-content: center; min-height: 40px; padding: 0 var(--s4); border: 1px solid var(--line); border-radius: var(--radius); background: linear-gradient(var(--surface), var(--stripe)); color: var(--ink); font-weight: 700; font-size: 12px; transition: border-color var(--quick), background var(--quick); }
+.btn:hover { border-color: var(--muted); text-decoration: none; } .btn:active { background: var(--column); }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.btn.person { background: var(--person); border-color: var(--person); color: var(--on-accent); }
 .btn.danger { color: var(--bad); } .btn.danger:hover { border-color: var(--bad); background: var(--bad-soft); }
 .btn:disabled { opacity: .55; cursor: progress; }
 
-.state { display: inline-flex; align-items: center; gap: 5px; font-size: var(--small); font-weight: 500; white-space: nowrap; color: var(--muted); }
-.state svg { width: 13px; height: 13px; flex: none; }
-.state.good { color: var(--good); } .state.hold { color: var(--hold); } .state.bad { color: var(--bad); } .state.live { color: var(--accent); }
+.state { display: inline-flex; align-items: center; gap: 5px; font-size: var(--small); font-weight: 700; color: var(--muted); }
+.state svg { width: 13px; height: 13px; flex: none; } .state:empty { display: none; }
+.state.good { color: var(--good); } .state.hold { color: var(--hold); } .state.bad { color: var(--bad); } .state.live { color: var(--accent); } .state.person { color: var(--person); }
 
+/* A person has initials on their own colour. An agent has a pattern made from its name. */
+.face { display: inline-grid; place-items: center; flex: none; width: 34px; height: 34px; border: 1px solid var(--line); border-radius: 3px; background: var(--surface); overflow: hidden; font-weight: 700; }
+.face svg { width: 100%; height: 100%; } .face.person { background: var(--person); border-color: var(--person); color: var(--on-accent); }
 
-.btn.person { background: var(--person); border-color: var(--person); color: var(--on-accent); }
-
-/* An agent is round, a person is square and in their own colour */
-.face { display: inline-grid; place-items: center; flex: none; width: 34px; height: 34px; border-radius: 50%; background: var(--surface); border: 1.5px solid var(--ink); font-size: 12px; font-weight: 600; letter-spacing: .02em; color: var(--ink); }
-.face.person { border-radius: 9px; background: var(--person); border-color: var(--person); color: var(--on-accent); }
-
-.nothing { color: var(--muted); max-width: 46ch; }
+.nothing { color: var(--muted); max-width: 60ch; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }

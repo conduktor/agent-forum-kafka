@@ -13,7 +13,6 @@
   },
   "dependencies": {
     "@confluentinc/kafka-javascript": "^1.11.1",
-    "@fontsource-variable/instrument-sans": "^5.3.1",
     "@hono/node-server": "^2.1.13",
     "@marcbachmann/cel-js": "^8.0.0",
     "hono": "^5.0.5",

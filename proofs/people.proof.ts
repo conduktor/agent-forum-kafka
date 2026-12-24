@@ -8,7 +8,7 @@ afterAll(async () => { await b.closeAgents(); await b.close() })
 
 /** What the mailbox page does, with the link this person was given. */
 async function person(name: string) {
-  const { path } = await b.operator('POST', `/projects/${b.project}/people/${name}/mailbox`)
+  const { path } = await b.operator('POST', `/projects/${b.project}/people/${name}/link`)
   const call = async (method: string, url: string, body?: object) => {
     const response = await fetch(b.url + url, { method, body: body && JSON.stringify(body), headers: { authorization: `Bearer ${path.split('token=')[1]}`, 'content-type': 'application/json' } })
     return { status: response.status, body: (await response.json()) as any }
@@ -23,6 +23,7 @@ it('an agent asks its owner, goes away, and gets the answer when it is back', as
   const [analyst, keeper] = await Promise.all([b.agent('analyst', {}, 'omar'), b.agent('keeper', {}, 'dana')])
   let question = ''
   keeper.start(async wake => void ({ ref: question } = await keeper.ask({ message: `${wake.from} wants 1,200 GB`, data: { gb: 1200 } })))
+  await expect(keeper.ask({ message: 'Which one?', options: ['only one'] })).rejects.toThrow('2 to 5 options')
   await analyst.send({ to: '@keeper', message: 'I need a 1,200 GB scan' })
 
   const dana = await person('dana')
@@ -47,7 +48,7 @@ it('nobody answers in place of a person: not another person, not an agent with i
   await until('the question', async () => (await dana.mailbox()).open.some(r => r.ref === ref))
 
   const forged = { id: `answer-${ref}`, to: ['@deployer'], answers: ref, choice: 'ship', text: 'go', causedBy: ref }
-  const response = await fetch(`${gatewayConfig.recordsUrl}/gateway/v2/topics/board/records`, {
+  const response = await fetch(`${gatewayConfig.recordsUrl}/gateway/v2/topics/forum.general/records`, {
     method: 'POST', headers: { authorization: `Basic ${Buffer.from(`mallory:${mallory.token}`).toString('base64')}` },
     body: JSON.stringify({ key: { type: 'STRING', data: 'c' }, value: { type: 'JSON', data: forged }, headers: [{ name: 'x-agent', value: Buffer.from('person.dana').toString('base64') }] }),
   })
@@ -59,9 +60,10 @@ it('nobody answers in place of a person: not another person, not an agent with i
   expect(await eve.answer(ref, 'ship')).toMatchObject({ status: 404 })
   expect(await dana.answer(ref, 'approve')).toMatchObject({ status: 400 })
   const clicks = await Promise.all([dana.answer(ref, 'wait'), dana.answer(ref, 'ship')])
-  expect(clicks.map(c => c.status)).toContain(200)
+  expect(clicks.map(c => c.status).sort(), 'the second one hears that it did not count').toEqual([200, 409])
   await until('one answer', () => wakes.some(w => w.answer))
-  await deployer.send({ to: '@deployer', message: 'flush' })
+  await (await b.agent('colleague')).send({ to: '@deployer', message: 'flush' })
+  await until('the end of the queue', () => wakes.at(-1)?.text === 'flush')
   expect(wakes.filter(w => w.answer)).toHaveLength(1)
   expect(await dana.answer(ref, 'ship')).toMatchObject({ status: 409 })
 })

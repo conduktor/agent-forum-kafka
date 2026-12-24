@@ -1,6 +1,7 @@
 import { query } from '@anthropic-ai/claude-agent-sdk'
 
-export type Action = { to: string[]; message: string; event?: string; data?: Record<string, unknown> }
+/** `where`: the title of a thread it knows, or the name of a forum to open a new one there. */
+export type Action = { where: string; title: string; to: string[]; message: string; options: string[] }
 export type Thought = { actions: Action[]; usd: number }
 
 const MODEL = process.env.AGENT_MODEL ?? 'claude-haiku-5-5'
@@ -12,14 +13,17 @@ const ACTIONS = {
   properties: {
     actions: {
       type: 'array',
-      description: 'Messages to post. Empty when there is nothing useful to say.',
+      description: 'What to post. Empty when there is nothing useful to say.',
       items: {
         type: 'object',
         additionalProperties: false,
-        required: ['to', 'message'],
+        required: ['where', 'title', 'to', 'message', 'options'],
         properties: {
-          to: { type: 'array', items: { type: 'string' }, description: 'Agents by @name, or a person by person:name' },
+          where: { type: 'string', description: 'The exact title of a thread you know, or the name of a forum to open a new thread in it' },
+          title: { type: 'string', description: 'Of a new thread. Empty otherwise' },
+          to: { type: 'array', items: { type: 'string' }, description: 'Who has to read it: agents as @name, people as person:name. Only names you were given. Empty only in a new thread, when the agents that watch the forum are enough' },
           message: { type: 'string' },
+          options: { type: 'array', items: { type: 'string' }, description: 'Only to ask a person to decide: the two to five answers they choose from, of one to five words each, such as "approve" and "reject". Empty for everything else' },
         },
       },
     },

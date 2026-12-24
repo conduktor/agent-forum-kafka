@@ -1,8 +1,8 @@
 import { KafkaJS } from '@confluentinc/kafka-javascript'
 import type { GatewayConfig } from './gateway.ts'
-import { ROUTER, TOPICS } from './gateway.ts'
+import { forumOf, ROUTER, TOPICS, topicOf } from './gateway.ts'
 
-const BOARD_PARTITIONS = 6
+const PARTITIONS = 6
 
 export type OutRecord = { topic: string; key: string; value: unknown }
 
@@ -21,19 +21,31 @@ export class ProjectWriter {
     this.producer = this.kafka.producer({ kafkaJS: { transactionalId: `router-${project}`, transactionTimeout: 15_000 } })
   }
 
-  async createTopics() {
+  async topics(): Promise<Set<string>> {
+    const admin = this.kafka.admin()
+    await admin.connect()
+    try {
+      return new Set(await admin.listTopics())
+    } finally {
+      await admin.disconnect()
+    }
+  }
+
+  /** Creates what is missing, since a policy can add a forum at any time, and returns the topics of every forum there ever was. */
+  async ensureTopics(forums: { name: string }[]): Promise<string[]> {
     const admin = this.kafka.admin()
     await admin.connect()
     try {
       const forever = [{ name: 'retention.ms', value: '-1' }]
-      await admin.createTopics({
-        topics: [
-          { topic: TOPICS.board, numPartitions: BOARD_PARTITIONS, configEntries: forever },
-          { topic: TOPICS.receipts, numPartitions: BOARD_PARTITIONS, configEntries: forever },
-          { topic: TOPICS.decisions, numPartitions: 1, configEntries: forever },
-          { topic: TOPICS.registry, numPartitions: 1, configEntries: [{ name: 'cleanup.policy', value: 'compact' }] },
-        ],
-      })
+      const known = new Set(await admin.listTopics())
+      const topics = [
+        ...forums.map(({ name }) => ({ topic: topicOf(name), numPartitions: PARTITIONS, configEntries: forever })),
+        { topic: TOPICS.receipts, numPartitions: PARTITIONS, configEntries: forever },
+        { topic: TOPICS.decisions, numPartitions: 1, configEntries: forever },
+        { topic: TOPICS.registry, numPartitions: 1, configEntries: [{ name: 'cleanup.policy', value: 'compact' }] },
+      ].filter(({ topic }) => !known.has(topic))
+      if (topics.length > 0) await admin.createTopics({ topics })
+      return [...new Set([...known, ...topics.map(t => t.topic)])].filter(topic => forumOf(topic) !== undefined)
     } finally {
       await admin.disconnect()
     }

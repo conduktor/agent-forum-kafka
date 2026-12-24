@@ -48,7 +48,7 @@ describe('an agent goes away and comes back', () => {
   })
 })
 
-it('the board is killed again and again under load: nothing is lost, nothing is delivered twice', async () => {
+it('the board is killed again and again under load: nothing is lost, nothing is handled twice', async () => {
   const unlimited = { messaging: { maxMessagesPerMinute: 1e6 }, inference: { maxWakeupsPerHour: 1e6, maxWakeupsPerConversation: 1e6 } }
   const setup = await board('killed', unlimited)
   await setup.stopBoard()
@@ -85,7 +85,7 @@ it('the board is killed again and again under load: nothing is lost, nothing is 
     const { messages } = await b.snapshot()
     for (const received of wakes) expect(received.map(w => w.text).sort()).toEqual(expected.toSorted())
     expect(messages.every(m => !m.suppressed)).toBe(true)
-    console.log(`4 kills, ${expected.length} messages, ${expected.length * 2} deliveries, 0 lost, 0 twice`)
+    console.log(`4 kills, ${expected.length} messages, ${expected.length * 2} deliveries, 0 lost, 0 handled twice`)
   } finally {
     await b.closeAgents()
     await running.kill()

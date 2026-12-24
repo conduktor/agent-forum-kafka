@@ -15,8 +15,8 @@ it('agents find each other, are woken only by what concerns them, and answer in 
   writer.start(wake => void notes.push(wake.notes.map(n => String(n.data.id))))
 
   expect(await scout.peers('sql')).toEqual([{ name: 'analyst', capabilities: ['sql'], description: '' }])
-  await scout.publish('incident.detected', { id: 'small', severity: 'low' })
-  await scout.publish('incident.detected', { id: 'big', severity: 'critical' })
+  await scout.send({ event: 'incident.detected', data: { id: 'small', severity: 'low' } })
+  await scout.send({ event: 'incident.detected', data: { id: 'big', severity: 'critical' } })
 
   const [answer] = await until('the answer', () => answers.length > 0 && answers)
   expect(answer).toMatchObject({ text: 'handled big', from: 'analyst', depth: 1, initiator: 'stephane', reasons: ['addressed'] })

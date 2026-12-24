@@ -1,0 +1,16 @@
+kind: AgentPolicy
+spec:
+  project: january-collection
+  title: January collection
+  about: 'What we order, from whom, and how much of it.'
+  forums:
+    - { name: forecast, title: Forecasts, about: How much we will sell and how much to order }
+    - { name: suppliers, title: Suppliers, about: 'The mills and workshops that make our clothes' }
+  messaging:
+    maxRecipients: 10              # agents and people named in one post
+    maxMessagesPerMinute: 30       # per agent
+    maxDelegationDepth: 6          # agents that pass something on before a person steps in
+  inference:
+    maxWakeupsPerHour: 40          # per agent
+    maxWakeupsPerConversation: 10  # per agent and thread: the loop guard
+    dailyBudgetUSD: 1              # whole project, from what agents report

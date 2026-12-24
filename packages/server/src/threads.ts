@@ -1,22 +1,28 @@
 import { isPerson } from './people.ts'
 import type { Decision } from './route.ts'
 import type { Delivery, State } from './state.ts'
-import { deliveryKey, outcomeOf, restsOn } from './state.ts'
+import { deliveryKey, outcomeOf, restsOn, threadKey } from './state.ts'
+import type { View } from './trace.ts'
+import { decisionsIn } from './trace.ts'
 
 /**
  * person: a person has to decide. stuck: it ended on a problem. moving: an agent is on it. paused: the next agent is
- * offline. When nobody has anything left to do: answered if whoever asked was written back to, silent if not, noted if
- * it was a report that expects no answer, wrong if a person marked what started it as wrong.
+ * offline. away: it went on in another thread, which is not over. reply: it ends on a question to a person. When nobody
+ * has anything left to do: answered if whoever asked was written back to, silent if not, or if it ends on a question that
+ * nobody came back on, noted if it was a report that expects no answer, wrong if a person marked what started it as wrong.
  */
-export type ThreadStatus = 'person' | 'stuck' | 'silent' | 'moving' | 'paused' | 'answered' | 'noted' | 'wrong'
+export type ThreadStatus = 'person' | 'stuck' | 'silent' | 'moving' | 'paused' | 'away' | 'reply' | 'answered' | 'noted' | 'wrong'
 
 /** One piece of work: what somebody asked, everything said about it, and where it stands. */
 export type Thread = {
   id: string
+  forum: string
   status: ThreadStatus
   /** Who has the next move, or where it got stuck. */
   on: string[]
   problem?: { ref: string; agent?: string; why: string }
+  /** A post of the other thread that this one waits for. */
+  away?: string
   /** Who marked something in it as wrong. */
   markedBy?: string
   /** Something said elsewhere, marked as wrong, that part of this was written because of. */
@@ -45,35 +51,57 @@ const problemOf = (state: State, { ref, suppressed, unknown, deliveries }: Decis
   }
 }
 
-/** Whether the one who started it got a word back: what an ended request is worth, without judging its content. */
-function ending(state: State, [first, ...later]: Decision[]): ThreadStatus {
-  if (state.corrections.has(first!.ref)) return 'wrong'
-  const isWordBack = (d: Decision) => !d.correction && !state.corrections.has(d.ref) && d.deliveries.some(x => x.agent === first!.sender)
-  return later.some(isWordBack) ? 'answered' : first!.event ? 'noted' : 'silent'
+const asks = (text: string) => /\?["”’)\]]*(\s|$)/.test(text)
+
+/** The last post is a question, everyone has read it, and nobody came back on it. */
+function dangling(state: State, decisions: Decision[], caused: Map<string | undefined, Decision[]>): [ThreadStatus, string[]] | undefined {
+  const last = decisions.findLast(d => !d.suppressed)
+  if (!last || last.correction || last.answer || last.options || last.deliveries.length === 0 || caused.has(last.ref) || !asks(state.messages.get(last.ref)?.text ?? '')) return
+  const people = last.deliveries.filter(d => d.mode === 'told').map(d => d.agent)
+  return people.length > 0 ? ['reply', people] : ['silent', [last.sender]]
 }
 
-/** Latest first. */
-export function threadsOf(state: State, isRunning: (agent: string) => boolean): Thread[] {
-  const answered = new Set([...state.decisions.values()].map(d => d.cause?.ref))
-  return [...Map.groupBy(state.decisions.values(), d => d.conversation)].map(([id, decisions]): Thread => {
-    const open = (outcome: string): Delivery[] => decisions.flatMap(d => d.deliveries.filter(delivery => outcomeOf(state, d.ref, delivery) === outcome))
-    const names = (deliveries: Delivery[]) => [...new Set(deliveries.map(d => d.agent))]
-    const asked = names(open('asked'))
-    const next = names([...open('running'), ...open('waiting')])
+/** Whether the one who started it got a word back: what an ended request is worth, without judging its content. */
+/** `elsewhere`: what was written in other threads because of this one. */
+function ending(state: State, [first, ...later]: Decision[], elsewhere: Decision[]): ThreadStatus {
+  if (state.corrections.has(first!.ref)) return 'wrong'
+  const asker = first!.sender
+  // To a person, a post in their thread is a word back even when it names nobody
+  const isWordBack = (d: Decision) => !d.correction && !state.corrections.has(d.ref) && d.sender !== asker
+    && (d.deliveries.some(x => x.agent === asker) || (isPerson(asker) && !isPerson(d.sender) && d.deliveries.length + d.unknown.length === 0))
+  const told = elsewhere.some(d => !d.correction && d.sender !== asker && d.deliveries.some(x => x.agent === asker))
+  return told || later.some(isWordBack) ? 'answered' : first!.event ? 'noted' : 'silent'
+}
+
+/** Latest first. `view`: what whoever looks may know. The rest does not show in the status either. */
+export function threadsOf(state: State, isRunning: (agent: string) => boolean, view?: View): Thread[] {
+  const visible = decisionsIn(state, view)
+  const caused = Map.groupBy(visible.filter(d => !d.suppressed), d => d.cause?.ref)
+  const open = (decisions: Decision[], ...outcomes: string[]) =>
+    [...new Set(decisions.flatMap(d => d.deliveries.filter(delivery => outcomes.includes(outcomeOf(state, d.ref, delivery))).map(delivery => delivery.agent)))]
+  const follow = (ref: string): Decision[] => (caused.get(ref) ?? []).flatMap(d => [d, ...follow(d.ref)])
+  return [...Map.groupBy(visible, d => threadKey(d.forum, d.conversation)).values()].map((decisions): Thread => {
+    const { conversation: id, forum } = decisions[0]!
+    const asked = open(decisions, 'asked')
+    const next = open(decisions, 'running', 'waiting')
     const working = next.filter(isRunning)
+    const beyond = [...new Set(decisions.flatMap(d => follow(d.ref)))].filter(d => threadKey(d.forum, d.conversation) !== threadKey(forum, id))
+    const holdingUp = beyond.findLast(d => open([d], 'asked', 'running', 'waiting').length > 0)
     // A problem that somebody went on from is part of the story. One that nothing came after is where it got stuck.
-    const problem = decisions.filter(d => !answered.has(d.ref)).map(d => problemOf(state, d)).find(p => p)
+    const problem = decisions.filter(d => !caused.has(d.ref)).map(d => problemOf(state, d)).find(p => p)
     const [status, on]: [ThreadStatus, string[]] =
       asked.length > 0 ? ['person', asked]
       : working.length > 0 ? ['moving', working]
       : problem ? ['stuck', problem.agent ? [problem.agent] : []]
       : next.length > 0 ? ['paused', next]
-      : [ending(state, decisions), []]
+      : holdingUp ? ['away', open([holdingUp], 'asked', 'running', 'waiting')]
+      : dangling(state, decisions, caused)
+      ?? [ending(state, decisions, decisions.flatMap(d => caused.get(d.ref) ?? []).filter(d => threadKey(d.forum, d.conversation) !== threadKey(forum, id))), []]
     const everyone = [...new Set(decisions.flatMap(d => [d.sender, ...d.deliveries.map(x => x.agent)]))]
     const at = decisions.map(d => state.messages.get(d.ref)?.at ?? d.at)
     const refs = new Set(decisions.map(d => d.ref))
     return {
-      id, status, on, problem: status === 'stuck' ? problem : undefined,
+      id, forum, status, on, problem: status === 'stuck' ? problem : undefined, away: status === 'away' ? holdingUp?.ref : undefined,
       markedBy: decisions.map(d => state.corrections.get(d.ref)?.by).find(by => by),
       restsOn: decisions.map(d => restsOn(state, d.ref)).find(ref => ref && !refs.has(ref)),
       refs: decisions.map(d => d.ref),

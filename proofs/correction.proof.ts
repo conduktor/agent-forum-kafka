@@ -61,13 +61,37 @@ it('an agent that was thinking when the correction came does not spread the clai
   expect(wakes[1]!.correction).toMatchObject({ ref, reason: 'It is open.' })
 })
 
+it('an agent that is busy elsewhere gets the correction, and never the claim', async () => {
+  const [source, busy] = await Promise.all([b.agent('rumour'), b.agent('busy')])
+  let finish = () => {}
+  const working = new Promise<void>(resolve => (finish = resolve))
+  const handled: string[] = []
+  busy.start(async wake => { handled.push(wake.correction ? 'the correction' : wake.text); if (wake.text === 'long work') await working })
+  await source.send({ to: '@busy', message: 'long work' })
+  await until('it to work', () => handled.length === 1)
+  const { ref } = await source.send({ to: '@busy', message: 'The mill burnt down' })
+  await until('the claim to wait', async () => (await b.snapshot()).messages.find(m => m.ref === ref)?.deliveries[0]?.outcome === 'waiting')
+  await mark(ref, 'It did not.')
+  await until('it to be taken back', async () => (await b.snapshot()).messages.find(m => m.ref === ref)!.deliveries[0]!.outcome === 'withdrawn')
+  // Taken back, it counts again. Marked again, it does not
+  const first = (await b.snapshot()).messages.find(m => m.correction?.of === ref)!.ref
+  await mark(first, 'It did after all.')
+  const second = (await b.snapshot()).messages.find(m => m.correction?.of === first)!.ref
+  await mark(second, 'No, it did not.')
+  await source.send({ to: '@busy', message: 'the end' })
+  finish()
+  await until('the rest', () => handled.at(-1) === 'the end')
+  expect(handled).not.toContain('The mill burnt down')
+  expect(handled.slice(0, 2)).toEqual(['long work', 'the correction'])
+})
+
 it('an agent cannot mark anything as wrong, even with its own credentials, nor can somebody unknown', async () => {
   const honest = await b.agent('honest')
   const wakes = recording(await b.agent('reader'))
   const { ref } = await honest.send({ to: '@reader', message: 'The door is open' })
   await until('the message', () => wakes.length === 1)
   const mallory = await b.platform.register(b.project, { name: 'mallory', capabilities: [], description: '', owner: 'eve' })
-  const response = await fetch(`${gatewayConfig.recordsUrl}/gateway/v2/topics/board/records`, {
+  const response = await fetch(`${gatewayConfig.recordsUrl}/gateway/v2/topics/forum.general/records`, {
     method: 'POST', headers: { authorization: `Basic ${Buffer.from(`mallory:${mallory.token}`).toString('base64')}` },
     body: JSON.stringify({ key: { type: 'STRING', data: 'c' }, value: { type: 'JSON', data: { id: 'x', to: ['@reader'], corrects: ref, text: 'It is closed' } }, headers: [{ name: 'x-agent', value: Buffer.from('person.dana').toString('base64') }] }),
   })
@@ -84,7 +108,7 @@ it('a person who is asked sees that what led to the question was wrong', async (
   alarm.start(() => {})
   buyer.start(async wake => void (wake.correction ?? await buyer.ask({ message: 'Buy 500 coats?' })))
   const { ref } = await alarm.send({ to: '@buyer', message: 'Stock is at zero' })
-  const { path } = await b.operator('POST', `/projects/${b.project}/people/omar/mailbox`)
+  const { path } = await b.operator('POST', `/projects/${b.project}/people/omar/link`)
   const mailbox = async (): Promise<any> => (await fetch(`${b.url}/v1/mailbox`, { headers: { authorization: `Bearer ${path.split('token=')[1]}` } })).json()
   await until('the question', async () => (await mailbox()).open.length === 1)
   await mark(ref, 'Stock is at 480.')

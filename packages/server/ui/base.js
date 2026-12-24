@@ -1,14 +1,24 @@
+/** A person's token says so in its first part. The operator's is any string. */
+const isPersonal = token => { try { return JSON.parse(atob(token.split('.')[0].replaceAll('-', '+').replaceAll('_', '/'))).use === 'mailbox' } catch { return false } }
+
 /**
- * Takes the credential out of the address, so that it is not shared with a link or kept in the history. `storage` says how
- * long it lasts: localStorage for this browser, sessionStorage for this tab, so that two mailboxes can be open side by side.
+ * Who looks at the board. The token comes in the address once, and is taken out of it so that it is not shared with a link
+ * or kept in the history. The operator is remembered by the browser, a person by the tab: two people can be open side by side.
  */
-export function credential(name, storage) {
+export function viewer() {
   // A link pasted in a tab that already shows this page only changes the hash, which does not load anything
-  addEventListener('hashchange', () => location.hash.includes('token=') && location.reload())
-  const given = new URLSearchParams(location.hash.slice(1)).get('token')
-  if (given) { storage.setItem(name, given); history.replaceState(null, '', location.pathname) }
-  return storage.getItem(name) ?? ''
+  addEventListener('hashchange', () => location.hash.startsWith('#token=') && location.reload())
+  const given = location.hash.startsWith('#token=') && new URLSearchParams(location.hash.slice(1)).get('token')
+  if (given) {
+    if (isPersonal(given)) sessionStorage.setItem('person', given)
+    else { sessionStorage.removeItem('person'); localStorage.setItem('operator', given) }
+    history.replaceState(null, '', location.pathname)
+  }
+  const person = sessionStorage.getItem('person')
+  return person ? { token: person, api: '/v1/me', personal: true } : { token: localStorage.getItem('operator') ?? '', api: '/operator', personal: false }
 }
+/** Back to what this browser remembers, if anything. */
+export const leave = () => { sessionStorage.removeItem('person'); location.assign('/') }
 
 export const caller = token => async (method, path, body) => {
   const response = await fetch(path, { method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: body && JSON.stringify(body) })
@@ -64,17 +74,32 @@ export function icon(name) {
   return svg
 }
 export const state = (tone, glyph, text) => h('span', { class: `state ${tone}` }, icon(glyph), text)
-export const time = at => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+export function time(at) {
+  const date = new Date(at), clock = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+  return date.toDateString() === new Date().toDateString() ? `Today, ${clock}` : `${date.toLocaleDateString([], { day: 'numeric', month: 'short' })}, ${clock}`
+}
 
 export const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`
-export const why = reason => ({ addressed: 'named in it', asked: 'asked by name', owner: 'the agent acts for them', answer: 'it asked the question' })[reason] ?? reason.replace(/^capability:/, 'can do ').replace(/^subscribed:/, 'subscribed to ')
-
-
-/** Two letters that stand for an agent or a person, the same on the map and in a story. */
+/** A person is their initials. An agent is a pattern made from its name: the same one everywhere, easy to tell from its neighbours. */
 export function face(identity) {
-  const words = named(identity).split(/[-_ ]/)
-  const letters = words.length > 1 ? words[0][0] + words[1][0] : words[0].slice(0, 2)
-  return h('span', { class: `face${identity.startsWith('person:') ? ' person' : ''}`, 'aria-hidden': 'true' }, letters.toUpperCase())
+  if (identity.startsWith('person:')) return h('span', { class: 'face person', 'aria-hidden': 'true' }, named(identity).slice(0, 2).toUpperCase())
+  let hash = 2166136261
+  for (const c of identity) hash = Math.imul(hash ^ c.charCodeAt(0), 16777619) >>> 0
+  const NS = 'http://www.w3.org/2000/svg', svg = document.createElementNS(NS, 'svg')
+  svg.setAttribute('viewBox', '-1 -1 7 7'); svg.setAttribute('shape-rendering', 'crispEdges'); svg.style.color = `var(--f${(hash >>> 9) % 10})`
+  // Five columns, the last two mirror the first two
+  for (let i = 0, bits = Math.imul(hash, 2654435761) >>> 0; i < 15; i++, bits = (bits >>> 1) | ((bits & 1) << 31)) {
+    if (!(bits & 1)) continue
+    const column = Math.floor(i / 5), row = i % 5
+    for (const x of new Set([column, 4 - column])) {
+      const cell = document.createElementNS(NS, 'rect')
+      for (const [k, v] of Object.entries({ x, y: row, width: 1, height: 1, fill: 'currentColor' })) cell.setAttribute(k, v)
+      svg.append(cell)
+    }
+  }
+  return h('span', { class: 'face', 'aria-hidden': 'true' }, svg)
 }
+/** Agents address people as person:mia, and repeat it in their sentences. Readers get the name. */
+export const prose = text => text.replace(/@?\bperson:([a-z][a-z0-9_-]*)/g, (_, name) => named(`person:${name}`))
 /** People get a capital letter: their names start sentences. */
 export const named = identity => (identity.startsWith('person:') ? identity[7].toUpperCase() + identity.slice(8) : identity)

@@ -17,8 +17,15 @@ export const ROUTER = 'router'
 export const CONSOLE = 'console'
 export const SENDER_HEADER = 'x-agent'
 export const RECEIVED_HEADER = 'x-received-at'
-export const TOPICS = { board: 'board', receipts: 'receipts', decisions: 'decisions', registry: 'registry' } as const
+export const TOPICS = { receipts: 'receipts', decisions: 'decisions', registry: 'registry' } as const
+const FORUM = 'forum.'
+/** A forum is a topic, a thread is a key in it, a post is a record. */
+export const topicOf = (forum: string) => `${FORUM}${forum}`
+export const forumOf = (topic: string): string | undefined => (topic.startsWith(FORUM) ? topic.slice(FORUM.length) : undefined)
+/** Names a post by its place, e.g. legal:3-12, so whoever holds it can read it there, if they may. */
+export const refOf = (forum: string, partition: number, offset: number | string) => `${forum}:${partition}-${offset}`
 const LABEL = 'agent-board'
+const ANY_FORUM = 'forum\\..*'
 const TOKEN_SECONDS = 24 * 3600
 
 const basic = (user: string, password: string) => `Basic ${Buffer.from(`${user}:${password}`).toString('base64')}`
@@ -27,20 +34,20 @@ const acl = (user: string, resourceType: string, name: string, operation: string
   resourcePattern: { resourceType, name, patternType: 'LITERAL' }, principal: `User:${user}`, host: '*', operation, permissionType,
 })
 
-export type Access = { agents: string[]; stopped: string[]; people: string[] }
+/** Who takes part in a project, and the forums each may use. */
+export type Access = { agents: { name: string; forums: string[] }[]; stopped: string[]; people: { person: string; forums: string[] }[] }
 
 /**
  * What an agent can reach, whatever its code does. Everything absent from this list is refused by the Gateway.
  * One entry per agent rather than one for all: an account nobody registered has no rights, and Console shows each by name.
  */
 const projectAcls = ({ agents, stopped, people }: Access) => [
-  ...agents.flatMap(agent => [
-    acl(agent, 'TOPIC', TOPICS.board, 'READ'),
-    acl(agent, 'TOPIC', TOPICS.board, 'WRITE'),
-    acl(agent, 'TOPIC', TOPICS.receipts, 'WRITE'),
+  ...agents.flatMap(({ name, forums }) => [
+    ...forums.flatMap(forum => ['READ', 'WRITE'].map(operation => acl(name, 'TOPIC', topicOf(forum), operation))),
+    acl(name, 'TOPIC', TOPICS.receipts, 'WRITE'),
   ]),
   ...stopped.map(agent => acl(agent, 'TOPIC', '*', 'ALL', 'DENY')),
-  ...people.map(person => acl(accountOf(person), 'TOPIC', TOPICS.board, 'WRITE')),
+  ...people.flatMap(({ person, forums }) => forums.map(forum => acl(accountOf(person), 'TOPIC', topicOf(forum), 'WRITE'))),
   ...['READ', 'WRITE', 'CREATE'].map(operation => acl(ROUTER, 'TOPIC', '*', operation)),
   acl(ROUTER, 'TRANSACTIONAL_ID', '*', 'WRITE'),
   acl(ROUTER, 'GROUP', '*', 'READ'),
@@ -95,14 +102,14 @@ export class GatewayAdmin {
     await interceptor('sign', 'integrity.ProduceIntegrityPolicyPlugin', { topic: '.*', secretKeyUri, keyProviderConfig })
     await interceptor('verify', 'integrity.FetchIntegrityPolicyPlugin', { topic: '.*', missingSignaturePolicy: 'SKIP', keyProviderConfig })
 
-    // Reads a field of the message to refuse what is not JSON with an id, before it is on the board: every reader can rely on it
+    // Reads a field of the message to refuse what is not JSON with an id, before it is in a forum: every reader can rely on it
     await interceptor('shape', 'DynamicHeaderInjectionPlugin', {
-      topic: TOPICS.board, target: 'PRODUCE', overrideIfExists: true, failOnError: true, headers: { 'x-message-id': '{{record.value.id}}' },
+      topic: ANY_FORUM, target: 'PRODUCE', overrideIfExists: true, failOnError: true, headers: { 'x-message-id': '{{record.value.id}}' },
     })
     const fields = maskedFields(policy)
     if (fields.length > 0)
       await interceptor('mask', 'FieldLevelDataMaskingPlugin', {
-        topic: TOPICS.board, errorPolicy: 'fail_fetch', policies: [{ name: 'pii', rule: { type: 'MASK_ALL' }, fields }],
+        topic: ANY_FORUM, errorPolicy: 'fail_fetch', policies: [{ name: 'pii', rule: { type: 'MASK_ALL' }, fields }],
       })
     else await this.call('DELETE', `/interceptor/${project}-mask`, { vCluster: project }).catch(ignoreMissing)
   }
@@ -115,9 +122,9 @@ export class GatewayAdmin {
   }
 }
 
-/** Writes one message on the board as a person, with their own Gateway account. */
-export async function writeAs(config: GatewayConfig, account: string, token: string, conversation: string, body: object) {
-  const response = await fetch(`${config.recordsUrl}/gateway/v2/topics/${TOPICS.board}/records`, {
+/** Writes one post as a person, with their own Gateway account. */
+export async function writeAs(config: GatewayConfig, account: string, token: string, forum: string, conversation: string, body: object): Promise<string> {
+  const response = await fetch(`${config.recordsUrl}/gateway/v2/topics/${topicOf(forum)}/records`, {
     method: 'POST',
     headers: { authorization: basic(account, token), 'content-type': 'application/json' },
     body: JSON.stringify({ key: { type: 'STRING', data: conversation }, value: { type: 'JSON', data: body } }),
@@ -125,6 +132,7 @@ export async function writeAs(config: GatewayConfig, account: string, token: str
   const result: any = await response.json()
   // The outcome of the record is in the body, under an HTTP 200
   if (!response.ok || result.errorCode !== 200) throw new Error(`Gateway refused what ${account} wrote: ${result.message ?? result.title}`)
+  return refOf(forum, result.partitionId, result.offset)
 }
 
 const ignoreMissing = (error: Error) => {
@@ -138,8 +146,10 @@ export class TopicReader {
   private cursor?: string
   private readonly url: string
   private readonly authorization: string
+  private readonly topic: string
 
   constructor(config: GatewayConfig, topic: string, token: string) {
+    this.topic = topic
     this.url = `${config.recordsUrl}/gateway/v2/topics/${topic}/records`
     this.authorization = basic(ROUTER, token)
   }
@@ -159,7 +169,7 @@ export class TopicReader {
     const records: LogRecord[] = page.records.map((r: any) => {
       const headers = Object.fromEntries((r.headers ?? []).map((h: any) => [h.name, Buffer.from(h.value ?? '', 'base64').toString()]))
       return {
-        partition: r.partitionId, offset: r.offset, ref: `${r.partitionId}-${r.offset}`, key: r.key?.data ?? '', value: r.value?.data ?? null,
+        partition: r.partitionId, offset: r.offset, ref: refOf(this.topic, r.partitionId, r.offset), key: r.key?.data ?? '', value: r.value?.data ?? null,
         sender: identityOf(headers[SENDER_HEADER] ?? ''), at: Number(headers[RECEIVED_HEADER]),
       }
     })

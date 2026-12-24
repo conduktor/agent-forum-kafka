@@ -30,7 +30,7 @@ async function patiently<T>(work: () => Promise<T>): Promise<T> {
 const authorization = ({ user, token }: Access) => `Basic ${Buffer.from(`${user}:${token}`).toString('base64')}`
 
 /** Writes one JSON record. A retry can write it twice: the caller gives it an id, and the router drops the second one. */
-export const produce = (access: Access, topic: string, key: string, value: unknown): Promise<{ ref: string }> =>
+export const produce = (access: Access, topic: string, key: string, value: unknown): Promise<{ place: string }> =>
   patiently(async () => {
     const response = await fetch(`${access.recordsUrl}/gateway/v2/topics/${topic}/records`, {
       method: 'POST',
@@ -41,7 +41,7 @@ export const produce = (access: Access, topic: string, key: string, value: unkno
     // The outcome of the record is in the body, under an HTTP 200
     const status = response.ok ? result.errorCode : response.status
     if (status !== 200) throw new RecordsError(status, result.message ?? result.title ?? `HTTP ${status}`)
-    return { ref: `${result.partitionId}-${result.offset}` }
+    return { place: `${result.partitionId}-${result.offset}` }
   })
 
 export const fetchPage = (access: Access, topic: string, query: Record<string, string>): Promise<Page> =>

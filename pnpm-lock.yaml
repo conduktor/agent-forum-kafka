@@ -34,9 +34,6 @@ importers:
       '@confluentinc/kafka-javascript':
         specifier: ^1.11.1
         version: 1.11.1
-      '@fontsource-variable/instrument-sans':
-        specifier: ^5.3.1
-        version: 5.3.1
       '@hono/node-server':
         specifier: ^2.1.13
         version: 2.1.13(hono@5.0.5)
@@ -138,9 +135,6 @@ packages:
   '@confluentinc/kafka-javascript@1.11.1':
     resolution: {integrity: sha512-jx2428jbVRA4IbRdRyypyn85BLuRGE07FeCnhnGn4AlW/UM8RShCs8EtK9/nr3qbDhxv3g/5+5qgufH2ilQ0Hw==}
     engines: {node: '>=18.0.0'}
-
-  '@fontsource-variable/instrument-sans@5.3.1':
-    resolution: {integrity: sha512-wzGCv+XcXpLmEGHols6perKNHgP9yzf4Qvrr2Q7z10wb2SxAHmYJDsVzXSGhBrabKMalfFHBC0zOIL6MiGkK9A==}
 
   '@hono/node-server@2.1.13':
     resolution: {integrity: sha512-/GunSCimhJKMmv3jREzs5qk1DlWxjETtyxlqsQBSEsG7LUUeVpD2VEwrDsCqU4jdedRodnhJpOHW/64iugnQiw==}
@@ -1225,8 +1219,6 @@ snapshots:
     transitivePeerDependencies:
       - encoding
       - supports-color
-
-  '@fontsource-variable/instrument-sans@5.3.1': {}
 
   '@hono/node-server@2.1.13(hono@4.13.28)':
     dependencies:
