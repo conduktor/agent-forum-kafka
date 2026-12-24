@@ -1,0 +1,114 @@
+name: agent-board
+
+services:
+  kafka:
+    image: apache/kafka:4.4.0
+    ports: ["39092:39092"]
+    environment:
+      KAFKA_PROCESS_ROLES: broker,controller
+      # 0: the Gateway maps the first port of its range to broker 0
+      KAFKA_NODE_ID: 0
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 0@localhost:9093
+      KAFKA_LISTENERS: INTERNAL://kafka:9092,HOST://:39092,CONTROLLER://localhost:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,HOST://localhost:39092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,HOST:PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS: 1
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+    healthcheck:
+      test: nc -z kafka 9092 || exit 1
+      interval: 2s
+      retries: 40
+
+  vault:
+    image: hashicorp/vault:1.21
+    cap_add: [IPC_LOCK]
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: agent-board-dev
+      VAULT_ADDR: http://127.0.0.1:8200
+      VAULT_TOKEN: agent-board-dev
+    healthcheck:
+      # Creates the signing key once: a new key on every start would orphan every signature
+      test: >-
+        vault kv get -field=key secret/agent-board
+        || vault kv put secret/agent-board key="$$(head -c 32 /dev/urandom | base64)"
+      interval: 2s
+      retries: 30
+
+  gateway:
+    image: conduktor/conduktor-gateway:3.24.0
+    sysctls:
+      # Room for many short connections during `just load`
+      net.ipv4.tcp_tw_reuse: 1
+      net.ipv4.ip_local_port_range: 1024 65535
+    depends_on:
+      kafka: { condition: service_healthy }
+      vault: { condition: service_healthy }
+    ports:
+      - "36969-36971:36969-36971"
+      - "38888:8888"
+      - "38889:8889"
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      GATEWAY_SECURITY_MODE: GATEWAY_MANAGED
+      GATEWAY_LISTENER_DEFAULT_SECURITY_PROTOCOL: SASL_PLAINTEXT
+      GATEWAY_LISTENER_DEFAULT_ROUTING: port
+      GATEWAY_LISTENER_DEFAULT_PORTS: 36969-36971
+      GATEWAY_LISTENER_DEFAULT_ADVERTISED_HOST: localhost
+      # For clients inside Docker, such as Console: there, localhost is their own container
+      GATEWAY_LISTENER_DOCKER_SECURITY_PROTOCOL: SASL_PLAINTEXT
+      GATEWAY_LISTENER_DOCKER_ROUTING: port
+      GATEWAY_LISTENER_DOCKER_PORTS: 46969-46971
+      GATEWAY_LISTENER_DOCKER_ADVERTISED_HOST: gateway
+      GATEWAY_USER_POOL_SECRET_KEY: ${GATEWAY_USER_POOL_SECRET_KEY:-YWdlbnQtYm9hcmQtbG9jYWwtZGV2LW9ubHktc2VjcmV0LWtleQ==}
+      # Nobody reaches the cluster outside a project: the passthrough vCluster denies by default
+      GATEWAY_ACL_ENABLED: "true"
+      GATEWAY_FEATURE_FLAGS_RECORDS_API: "true"
+      GATEWAY_ADMIN_API_USERS: "[{username: admin, password: conduktor, admin: true}]"
+      GATEWAY_LICENSE_KEY: ${GATEWAY_LICENSE_KEY:?put a Gateway license in .env}
+      VAULT_TOKEN: agent-board-dev
+    healthcheck:
+      test: curl -fs http://localhost:8888/health/ready || exit 1
+      interval: 3s
+      retries: 40
+
+  postgres:
+    image: postgres:16
+    profiles: [console]
+    environment:
+      POSTGRES_USER: conduktor
+      POSTGRES_PASSWORD: conduktor
+      POSTGRES_DB: conduktor
+    healthcheck:
+      test: pg_isready -U conduktor
+      interval: 2s
+      retries: 30
+
+  console:
+    image: conduktor/conduktor-console:1.50.1
+    profiles: [console]
+    depends_on:
+      postgres: { condition: service_healthy }
+      gateway: { condition: service_healthy }
+    ports: ["38080:8080"]
+    environment:
+      CDK_DATABASE_URL: postgresql://conduktor:conduktor@postgres:5432/conduktor
+      CDK_ORGANIZATION_NAME: agent-board
+      CDK_ADMIN_EMAIL: admin@agent-board.dev
+      CDK_ADMIN_PASSWORD: agentB0ard!
+      CDK_LICENSE: ${GATEWAY_LICENSE_KEY}
+      CDK_ENABLE_PRODUCT_METRICS: "false"
+      # What Kafka really stores. The projects, as seen through the Gateway, are added by `just console`
+      CDK_CLUSTERS_0_ID: kafka-raw
+      CDK_CLUSTERS_0_NAME: Kafka, behind the Gateway
+      CDK_CLUSTERS_0_COLOR: "#6B7280"
+      CDK_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+    healthcheck:
+      test: curl -fs http://localhost:8080/api/health/ready || exit 1
+      interval: 3s
+      retries: 80

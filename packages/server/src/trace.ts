@@ -1,0 +1,97 @@
+import type { State } from './state.ts'
+
+/** One agent reached by an idea: where it got it, whether it passed it on, what it did next. */
+export type Carrier = {
+  agent: string
+  owner?: string
+  /** First message in which this agent wrote the phrase, to pass it on or to refuse it. Absent: it was told and never wrote it. */
+  said?: { ref: string; at: number; text: string }
+  heard?: { ref: string; at: number; from: string }
+  next: Carrier[]
+}
+
+const normalise = (text: string) => text.toLowerCase().normalize('NFKD').replace(/\p{M}/gu, '').replace(/[’`]/g, "'").replace(/\s+/g, ' ')
+
+/**
+ * Who started a phrase and who caught it from whom. Follows deliveries, so an agent that read the board by itself shows up
+ * as a separate origin, and a reworded idea is not followed. `consequencesOf` follows any wording, from one message.
+ */
+export function traceIdea(state: State, phrase: string): Carrier[] {
+  const needle = normalise(phrase)
+  if (!needle.trim()) return []
+  const carriers = new Map<string, Carrier>()
+  const origins: Carrier[] = []
+  const texts = [...state.messages.values()].map(m => ({ m, text: normalise(m.text) })).sort((a, b) => a.m.at - b.m.at)
+  const exact = texts.filter(({ text }) => text.includes(needle))
+  // Nobody remembers a sentence to the word: without an exact match, all its words in any order will do
+  const words = needle.split(/[^\p{L}\p{N}.,:]+/u).filter(Boolean)
+  const carrying = (exact.length > 0 ? exact : texts.filter(({ text }) => words.every(word => text.includes(word)))).map(({ m }) => m)
+
+  for (const message of carrying) {
+    const said = { ref: message.ref, at: message.at, text: message.text }
+    const known = carriers.get(message.sender)
+    if (known) {
+      known.said ??= said
+    } else {
+      const origin: Carrier = { agent: message.sender, owner: state.agents.get(message.sender)?.owner, said, next: [] }
+      carriers.set(message.sender, origin)
+      origins.push(origin)
+    }
+    const source = carriers.get(message.sender)!
+    for (const [agent, refs] of state.delivered) {
+      if (carriers.has(agent) || !refs.has(message.ref)) continue
+      const reached: Carrier = { agent, owner: state.agents.get(agent)?.owner, heard: { ref: message.ref, at: message.at, from: message.sender }, next: [] }
+      carriers.set(agent, reached)
+      source.next.push(reached)
+    }
+  }
+  return origins
+}
+
+/** From a message back to the one that started it all. */
+export function chainTo(state: State, ref: string): string[] {
+  const chain: string[] = []
+  for (let at: string | undefined = ref; at && !chain.includes(at); at = state.decisions.get(at)?.cause?.ref) chain.unshift(at)
+  return chain
+}
+
+export type Consequence = { ref: string; agent: string; to: string[]; at: number; text: string; event?: string; next: Consequence[] }
+
+/** Everything that was said because of a message, whatever the words: what to go back over once it turns out to be wrong. */
+export function consequencesOf(state: State, ref: string): Consequence | undefined {
+  const message = state.messages.get(ref)
+  if (!message) return
+  const caused = Map.groupBy(state.decisions.values(), d => d.cause?.ref)
+  const follow = (at: string): Consequence => {
+    const m = state.messages.get(at)!
+    return { ref: at, agent: m.sender, to: m.to, at: m.at, text: m.text, event: m.event, next: (caused.get(at) ?? []).map(d => follow(d.ref)) }
+  }
+  return follow(ref)
+}
+
+/** The agents that heard a message or anything said because of it, and those later messages. `also`: more that rest on it. */
+export function relianceOn(state: State, ref: string, also: string[] = []): { rests: string[]; agents: string[] } {
+  const caused = Map.groupBy(state.decisions.values(), d => d.cause?.ref)
+  const follow = (at: string): string[] => [at, ...(caused.get(at) ?? []).flatMap(d => follow(d.ref))]
+  const heard = [...new Set([ref, ...also].flatMap(follow))].map(r => state.decisions.get(r)).filter(d => d !== undefined && !d.suppressed)
+  const everyone = heard.flatMap(d => [d!.sender, ...d!.deliveries.filter(x => x.mode !== 'dropped').map(x => x.agent)])
+  return { rests: heard.map(d => d!.ref).filter(r => r !== ref), agents: [...new Set(everyone)].filter(a => state.agents.has(a)) }
+}
+
+const figures = (text: string) => new Set(text.match(/\d[\d.,:]*\d/g)?.filter(f => f.length > 2) ?? [])
+
+/**
+ * Later messages, outside what a message caused, that repeat one of its figures. An agent can bring up from memory what it
+ * read in another request: no cause links the two, and the figure is what gives it away. A hint, not a proof.
+ */
+export function echoesOf(state: State, ref: string): string[] {
+  const source = state.messages.get(ref)
+  const consequences = consequencesOf(state, ref)
+  if (!source || !consequences) return []
+  const all = ({ ref, next }: Consequence): string[] => [ref, ...next.flatMap(all)]
+  const known = new Set([...all(consequences), ...chainTo(state, ref)])
+  const mine = figures(source.text)
+  return [...state.messages.values()]
+    .filter(m => m.at > source.at && !known.has(m.ref) && [...figures(m.text)].some(f => mine.has(f)))
+    .map(m => m.ref)
+}

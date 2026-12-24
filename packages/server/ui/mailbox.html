@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mailbox</title>
+<link rel="stylesheet" href="/ui/base.css">
+<style>
+  main { max-width: 760px; margin: 0 auto; padding: var(--s5) var(--s4) 80px; }
+  header .state { margin-left: auto; }
+  main > * + * { margin-top: var(--s4); }
+  .request { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: var(--s5); }
+  .request > * + * { margin-top: var(--s4); }
+  .top { display: flex; gap: var(--s2); align-items: center; flex-wrap: wrap; }
+  .top time { margin-left: auto; }
+  .question { font-size: var(--title); line-height: 1.45; overflow-wrap: anywhere; }
+  dl { display: grid; grid-template-columns: max-content 1fr; gap: var(--s1) var(--s4); margin: 0; }
+  dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; }
+  .because { border-left: 1px solid var(--line); padding-left: var(--s3); }
+  .because li { padding: var(--s1) 0; overflow-wrap: anywhere; }
+  .because ul { list-style: none; margin: 0; padding: 0; }
+  .doubt { background: var(--bad-soft); border-radius: var(--radius); padding: var(--s3) var(--s4); overflow-wrap: anywhere; } .doubt strong { color: var(--bad); }
+  .answer { display: flex; gap: var(--s2); flex-wrap: wrap; align-items: center; }
+  .answer input { flex: 1 1 240px; height: 44px; } .answer .btn { min-height: 44px; text-transform: capitalize; }
+  h2 { margin-top: 40px !important; }
+  .past { display: grid; grid-template-columns: 1fr auto; gap: 0 var(--s4); padding: var(--s3) 0; border-top: 1px solid var(--line); }
+  .past p { overflow-wrap: anywhere; } .past .choice { font-weight: 600; text-transform: capitalize; }
+</style>
+</head>
+<body>
+<header><h1 id="title">Mailbox</h1><span id="link" role="status" style="margin-left:auto"></span></header>
+<main id="main"></main>
+<script type="module">
+import { caller, credential, face, follow, h, named, plural, state, time } from '/ui/base.js'
+
+const $ = id => document.getElementById(id)
+const token = credential('mailbox', sessionStorage)
+const call = caller(token)
+/** What was typed and not sent survives the redraw when another request comes in. */
+const drafts = new Map()
+
+function since(at) {
+  const minutes = Math.round((Date.now() - at) / 60_000)
+  return minutes < 1 ? 'just now' : minutes < 60 ? `${minutes} min ago` : minutes < 1440 ? `${Math.round(minutes / 60)} h ago` : `${plural(Math.round(minutes / 1440), 'day')} ago`
+}
+
+function renderRequest(request) {
+  const key = `${request.project}/${request.ref}`
+  const problem = h('p', { role: 'alert' })
+  const comment = h('input', { 'aria-label': 'Comment for the agent', placeholder: 'Add a condition or a reason (optional)', maxlength: 5000, autocomplete: 'off', 'data-key': key })
+  comment.value = drafts.get(key) ?? ''
+  comment.addEventListener('input', () => drafts.set(key, comment.value))
+  const buttons = request.options.map((option, i) => h('button', { class: `btn${i === 0 ? ' person' : ''}`, onclick: async () => {
+    buttons.forEach(b => (b.disabled = true))
+    try {
+      await call('POST', `/v1/mailbox/${request.project}/${request.ref}`, { choice: option, comment: comment.value })
+      drafts.delete(key)
+      await refresh()
+    } catch (error) {
+      problem.replaceChildren(state('bad', 'bad', error.message))
+      buttons.forEach(b => (b.disabled = false))
+    }
+  } }, option))
+  const facts = Object.entries(request.data)
+  return h('article', { class: 'request' },
+    h('div', { class: 'top' }, face(request.from), h('strong', {}, request.from), h('span', { class: 'muted' }, request.actsFor && request.actsFor !== who ? `acts for ${named(`person:${request.actsFor}`)}, in ${request.project}` : `acts for you, in ${request.project}`),
+      h('time', { class: 'small muted', title: time(request.at) }, since(request.at))),
+    h('p', { class: 'question' }, request.text),
+    facts.length ? h('dl', {}, facts.map(([name, value]) => [h('dt', {}, name), h('dd', {}, typeof value === 'object' ? JSON.stringify(value) : String(value))])) : null,
+    request.because.length ? h('div', { class: 'because' }, h('p', { class: 'small muted' }, 'What led to this'), h('ul', {}, request.because.slice(-4).map(m => h('li', {}, h('strong', {}, named(m.from)), ' ', m.text)))) : null,
+    request.wrong ? h('div', { class: 'doubt' }, h('strong', {}, `What led to this was marked as wrong by ${named(request.wrong.by)}`), h('p', {}, `${named(request.wrong.from)} wrote: “${request.wrong.text}”`), h('p', {}, `What is true: ${request.wrong.reason}`)) : null,
+    request.stopped ? state('bad', 'bad', 'This agent was stopped. It will not see your answer.') : null,
+    h('div', { class: 'answer' }, comment, buttons), problem)
+}
+
+const renderPast = r => h('article', { class: 'past' },
+  h('p', {}, h('strong', {}, r.from), ' ', r.text), h('span', { class: 'choice' }, r.answer.choice),
+  h('p', { class: 'small muted' }, r.comment ? `“${r.comment}”` : 'No comment'), h('span', { class: 'small muted' }, `${named(r.answer.by)}, ${since(r.answer.at)}`))
+
+let me = ''
+let who = ''
+async function refresh() {
+  const { person, open, answered } = await call('GET', '/v1/mailbox')
+  me = named(person)
+  who = person.replace(/^person:/, '')
+  $('title').textContent = `Mailbox of ${me}`
+  document.title = open.length ? `(${open.length}) Mailbox of ${me}` : `Mailbox of ${me}`
+  const typing = document.activeElement?.dataset?.key
+  const caret = document.activeElement?.selectionStart
+  $('main').replaceChildren(
+    h('p', { class: 'muted' }, open.length === 0 ? 'No agent is waiting for you.' : open.length === 1 ? 'One agent waits for your decision.' : `${open.length} agents wait for your decision, oldest first.`),
+    ...(open.length ? [h('p', { class: 'muted small' }, `What you choose is sent at once to the agent that asked, signed as ${me}. It cannot be changed afterwards.`)] : []),
+    ...(open.length ? open.map(renderRequest) : [h('p', { class: 'nothing' }, 'When an agent that acts for you needs a decision, it asks here. Keep this page open: it updates by itself, and the tab shows how many wait.')]),
+    ...(answered.length ? [h('h2', {}, 'Already answered'), h('div', {}, answered.map(renderPast))] : []))
+  const field = typing && [...document.querySelectorAll('input[data-key]')].find(i => i.dataset.key === typing)
+  if (field) { field.focus(); field.setSelectionRange(caret, caret) }
+}
+
+try {
+  await refresh()
+  void follow(token, '/v1/mailbox/changes', refresh, live => $('link').replaceChildren(live ? state('good', 'done', 'live') : state('hold', 'hold', 'reconnecting')))
+} catch (error) {
+  $('main').replaceChildren(h('p', { class: 'nothing' }, error.status === 401 ? 'This link is not valid any more. Ask for a new one:' : error.message), h('pre', {}, 'just mailbox <project> <your name>'))
+}
+</script>
+</body>
+</html>

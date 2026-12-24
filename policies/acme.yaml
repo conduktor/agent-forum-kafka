@@ -1,0 +1,15 @@
+kind: AgentPolicy
+spec:
+  project: acme
+  messaging:
+    maxRecipients: 50
+    maxMessagesPerMinute: 100
+    maxDelegationDepth: 5
+  inference:
+    maxWakeupsPerHour: 30          # per agent
+    maxWakeupsPerConversation: 10  # per agent: the loop guard
+    dailyBudgetUSD: 1              # whole project, from what agents report
+  security:
+    allowCrossProject: false
+    requireDelegatedIdentity: true
+    maskPII: true

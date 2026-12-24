@@ -1,0 +1,46 @@
+@font-face { font-family: "Instrument Sans"; src: url("/ui/font.woff2") format("woff2-variations"); font-weight: 400 700; font-display: swap; }
+:root {
+  color-scheme: light;
+  --ink: #14201d; --muted: #55625d; --line: #d9dfdc; --paper: #f4f6f5; --surface: #ffffff;
+  --accent: #0a6b5c; --accent-soft: #dcefeb; --on-accent: #ffffff;
+  /* Kept for people: wherever this colour is, a human decided or has to */
+  --person: #4a3fc4; --person-soft: #ebe9fb;
+  --good: #1c6e3a; --hold: #855200; --hold-soft: #fdf3e0; --bad: #a8261c; --bad-soft: #fcebe9; --thread: #bcc8c3;
+  --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 24px; --s6: 40px;
+  --small: 13px; --body: 15px; --title: 18px; --headline: 31px;
+  --radius: 8px; --quick: 180ms ease-out;
+  --mono: ui-monospace, "SF Mono", Menlo, monospace;
+}
+* { box-sizing: border-box; }
+body { margin: 0; font: var(--body)/1.5 "Instrument Sans", ui-sans-serif, system-ui, sans-serif; color: var(--ink); background: var(--paper); }
+button, input, select { font: inherit; color: inherit; }
+button { cursor: pointer; touch-action: manipulation; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+h1, h2, h3, p { margin: 0; }
+h2 { font-size: var(--title); }
+.muted { color: var(--muted); } .small { font-size: var(--small); } .num { font-variant-numeric: tabular-nums; }
+code { font-family: var(--mono); font-size: .92em; }
+
+header { position: sticky; top: 0; z-index: 10; display: flex; gap: var(--s4); align-items: center; flex-wrap: wrap; padding: var(--s3) var(--s5); background: var(--surface); border-bottom: 1px solid var(--line); }
+header h1 { font-size: var(--title); }
+select, input { height: 40px; padding: 0 var(--s3); border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+
+.btn { min-height: 40px; padding: 0 var(--s4); border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); transition: background var(--quick), border-color var(--quick); }
+.btn:hover { border-color: var(--muted); } .btn:active { background: var(--paper); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.btn.danger { color: var(--bad); } .btn.danger:hover { border-color: var(--bad); background: var(--bad-soft); }
+.btn:disabled { opacity: .55; cursor: progress; }
+
+.state { display: inline-flex; align-items: center; gap: 5px; font-size: var(--small); font-weight: 500; white-space: nowrap; color: var(--muted); }
+.state svg { width: 13px; height: 13px; flex: none; }
+.state.good { color: var(--good); } .state.hold { color: var(--hold); } .state.bad { color: var(--bad); } .state.live { color: var(--accent); }
+
+
+.btn.person { background: var(--person); border-color: var(--person); color: var(--on-accent); }
+
+/* An agent is round, a person is square and in their own colour */
+.face { display: inline-grid; place-items: center; flex: none; width: 34px; height: 34px; border-radius: 50%; background: var(--surface); border: 1.5px solid var(--ink); font-size: 12px; font-weight: 600; letter-spacing: .02em; color: var(--ink); }
+.face.person { border-radius: 9px; background: var(--person); border-color: var(--person); color: var(--on-accent); }
+
+.nothing { color: var(--muted); max-width: 46ch; }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }

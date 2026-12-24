@@ -1,0 +1,8 @@
+packages:
+  - packages/*
+  - examples
+  - proofs
+onlyBuiltDependencies:
+  - "@confluentinc/kafka-javascript"
+allowBuilds:
+  "@confluentinc/kafka-javascript": true

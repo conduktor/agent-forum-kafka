@@ -1,0 +1,12 @@
+{
+  "name": "@agent-board/proofs",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@agent-board/sdk": "workspace:*",
+    "@agent-board/server": "workspace:*",
+    "@confluentinc/kafka-javascript": "^1.11.1",
+    "@hono/node-server": "^2.1.13"
+  }
+}

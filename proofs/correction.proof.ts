@@ -1,0 +1,92 @@
+import { afterAll, beforeAll, expect, it } from 'vitest'
+import type { Wake } from '@agent-board/sdk'
+import { board, gatewayConfig, recording, until } from './harness.ts'
+
+let b: Awaited<ReturnType<typeof board>>
+beforeAll(async () => { b = await board('correction'); await b.platform.addPerson(b.project, 'dana') })
+afterAll(async () => { await b.closeAgents(); await b.close() })
+
+const mark = (ref: string, reason = 'No row is missing.', by = 'dana', also: string[] = []) =>
+  b.operator<{ told: string[] }>('POST', `/projects/${b.project}/messages/${ref}/wrong`, { by, reason, also })
+const corrections = (wakes: Wake[]) => wakes.filter(w => w.correction)
+
+it('everyone who heard a wrong claim is told once, second hand and offline too, with what they wrote because of it', async () => {
+  const [monitor, keeper, analyst, desk, away, stranger] = await Promise.all(['monitor', 'keeper', 'analyst', 'desk', 'away', 'stranger'].map(name => b.agent(name))) as [any, any, any, any, any, any]
+  const heard: Record<string, Wake[]> = { keeper: [], analyst: [] }
+  keeper.start(async (wake: Wake) => { heard.keeper!.push(wake); if (!wake.correction) await keeper.send({ to: '@analyst', message: 'Hold every report on orders' }) })
+  analyst.start(async (wake: Wake) => { heard.analyst!.push(wake); if (!wake.correction) await analyst.send({ to: '@desk', message: 'The Q4 report is on hold' }) })
+  const [monitored, desked, strange] = [recording(monitor), recording(desk), recording(stranger)]
+  const { ref } = await monitor.send({ to: ['@keeper', '@away'], message: '41,000 rows are missing' })
+  await until('the claim to reach the desk', () => desked.length > 0)
+  await until('everyone to settle', async () => (await b.snapshot()).agents.every(a => a.running === 0))
+
+  const clicks = await Promise.allSettled([mark(ref), mark(ref)])
+  expect(clicks.some(c => c.status === 'fulfilled')).toBe(true)
+  await expect(mark(ref)).rejects.toThrow('dana already marked it as wrong')
+  await until('the corrections', () => [monitored, heard.keeper!, heard.analyst!, desked].every(wakes => corrections(wakes).length > 0))
+  expect(corrections(heard.analyst!)[0]).toMatchObject({
+    from: 'person:dana', initiator: 'dana', depth: 0,
+    correction: { ref, from: 'monitor', claim: '41,000 rows are missing', reason: 'No row is missing.', yours: [{ to: ['@desk'], text: 'The Q4 report is on hold' }] },
+    text: 'Correction. This was wrong, and written by monitor: "41,000 rows are missing"\nWhat is true: No row is missing.\nBecause of it you wrote to @desk: "The Q4 report is on hold"',
+  })
+  expect(corrections(monitored)[0]!.text).toContain('written by you')
+
+  const late = recording(await b.agent('away')) // it was off all along
+  await until('its mail', () => late.length > 0)
+  await away.send({ to: ['@away', '@stranger', '@desk'], message: 'flush' })
+  await until('the end of the queue', () => strange.length > 0 && desked.at(-1)?.text === 'flush')
+  expect(late.map(w => w.correction?.ref), 'the correction, and not the claim').toEqual([ref])
+  expect(strange.map(w => w.text), 'it never heard of it').toEqual(['flush'])
+  for (const wakes of [monitored, heard.keeper!, heard.analyst!, desked]) expect(corrections(wakes)).toHaveLength(1)
+
+  const { messages, threads } = await b.snapshot()
+  expect(messages.find(m => m.ref === ref)!.wrong).toMatchObject({ by: 'person:dana', reason: 'No row is missing.' })
+  expect(messages.filter(m => m.restsOn === ref).map(m => m.text)).toEqual(['Hold every report on orders', 'The Q4 report is on hold'])
+  expect(threads.find(t => t.refs.includes(ref))!.status).toBe('wrong')
+})
+
+it('an agent that was thinking when the correction came does not spread the claim', async () => {
+  const [source, slow, newcomer] = await Promise.all(['source', 'slow', 'newcomer'].map(name => b.agent(name))) as [any, any, any]
+  let finish = () => {}
+  const thinking = new Promise<void>(resolve => (finish = resolve))
+  slow.start(async (wake: Wake) => { if (wake.correction) return; await thinking; await slow.send({ to: '@newcomer', message: 'The shop is closed' }) })
+  const wakes = recording(newcomer)
+  source.start(() => {})
+  const { ref } = await source.send({ to: '@slow', message: 'Closed today' })
+  await until('it to think', async () => (await b.snapshot()).agents.find(a => a.name === 'slow')!.running === 1)
+  expect((await mark(ref, 'It is open.')).told).toEqual(['source', 'slow'])
+  finish()
+  await until('both messages', () => wakes.length === 2)
+  expect(wakes[0]!.text).toBe('The shop is closed')
+  expect(wakes[1]!.correction).toMatchObject({ ref, reason: 'It is open.' })
+})
+
+it('an agent cannot mark anything as wrong, even with its own credentials, nor can somebody unknown', async () => {
+  const honest = await b.agent('honest')
+  const wakes = recording(await b.agent('reader'))
+  const { ref } = await honest.send({ to: '@reader', message: 'The door is open' })
+  await until('the message', () => wakes.length === 1)
+  const mallory = await b.platform.register(b.project, { name: 'mallory', capabilities: [], description: '', owner: 'eve' })
+  const response = await fetch(`${gatewayConfig.recordsUrl}/gateway/v2/topics/board/records`, {
+    method: 'POST', headers: { authorization: `Basic ${Buffer.from(`mallory:${mallory.token}`).toString('base64')}` },
+    body: JSON.stringify({ key: { type: 'STRING', data: 'c' }, value: { type: 'JSON', data: { id: 'x', to: ['@reader'], corrects: ref, text: 'It is closed' } }, headers: [{ name: 'x-agent', value: Buffer.from('person.dana').toString('base64') }] }),
+  })
+  expect((await response.json() as any).errorCode).toBe(200)
+  await until('what it wrote', () => wakes.length === 2)
+  expect(wakes[1]).toMatchObject({ from: 'mallory', text: 'It is closed' })
+  expect(wakes[1]!.correction).toBeUndefined()
+  expect((await b.snapshot()).messages.find(m => m.ref === ref)!.wrong).toBeUndefined()
+  await expect(mark(ref, 'no', 'nobody')).rejects.toThrow('no person:nobody')
+})
+
+it('a person who is asked sees that what led to the question was wrong', async () => {
+  const [alarm, buyer] = await Promise.all([b.agent('alarm'), b.agent('buyer', {}, 'omar')])
+  alarm.start(() => {})
+  buyer.start(async wake => void (wake.correction ?? await buyer.ask({ message: 'Buy 500 coats?' })))
+  const { ref } = await alarm.send({ to: '@buyer', message: 'Stock is at zero' })
+  const { path } = await b.operator('POST', `/projects/${b.project}/people/omar/mailbox`)
+  const mailbox = async (): Promise<any> => (await fetch(`${b.url}/v1/mailbox`, { headers: { authorization: `Bearer ${path.split('token=')[1]}` } })).json()
+  await until('the question', async () => (await mailbox()).open.length === 1)
+  await mark(ref, 'Stock is at 480.')
+  expect((await mailbox()).open[0].wrong).toMatchObject({ from: 'alarm', text: 'Stock is at zero', by: 'person:dana', reason: 'Stock is at 480.' })
+})

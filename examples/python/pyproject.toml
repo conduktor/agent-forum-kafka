@@ -1,0 +1,11 @@
+[project]
+name = "agent-board-examples"
+version = "0.0.0"
+requires-python = ">=3.11"
+dependencies = ["agent-board", "langgraph>=1.3"]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+agent-board = { path = "../../packages/sdk-python", editable = true }
