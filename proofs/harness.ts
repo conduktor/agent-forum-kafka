@@ -6,7 +6,9 @@ import { KafkaJS } from '@confluentinc/kafka-javascript'
 import type { Agent, Registration, Wake } from '@agent-board/sdk'
 import { Conduktor } from '@agent-board/sdk'
 import { api } from '@agent-board/server/api'
-import { apiConfig, gatewayConfig } from '@agent-board/server/config'
+import { approvals } from '@agent-board/server/approvals'
+import { apiConfig, deciderConfig, gatewayConfig } from '@agent-board/server/config'
+import { decider } from '@agent-board/server/decider'
 import { Platform } from '@agent-board/server/platform'
 import { policyOf } from '@agent-board/server/policy'
 import type { Snapshot } from '@agent-board/server/snapshot'
@@ -48,9 +50,9 @@ export async function discard(project: string) {
 }
 
 /** A project of its own on the shared stack, and a board that serves it. */
-export async function board(name: string, overrides: object = {}) {
+export async function board(name: string, overrides: object = {}, model = deciderConfig) {
   const project = freshProject(name)
-  const platform = new Platform(gatewayConfig, () => {})
+  const platform = new Platform(gatewayConfig, { decide: decider(model), prove: approvals(apiConfig.secret).prove }, () => {})
   await platform.applyPolicy(policyOf(project, overrides))
   const server = serve({ fetch: api(platform, apiConfig).fetch, port: 0, hostname: '127.0.0.1' })
   await until('the board to listen', () => server.address())
@@ -68,12 +70,27 @@ export function client(url: string, project: string) {
     if (!response.ok) throw new Error(result.error)
     return result
   }
-  const enroll = async (owner?: string) => (await operator('POST', '/keys', { projects: [project], owner })).key as string
+  const enroll = async (owner?: string, writes?: string[]) => (await operator('POST', '/keys', { projects: [project], owner, writes })).key as string
+  /** The board as this person opens it, with the link they were given. */
+  const as = async (name: string) => {
+    const { path } = await operator('POST', `/projects/${project}/people/${name}/link`)
+    const ask = async (method: string, where: string, body?: object) => {
+      const response = await fetch(url + where, { method, body: body && JSON.stringify(body), headers: { authorization: `Bearer ${path.split('token=')[1]}`, 'content-type': 'application/json' } })
+      return { status: response.status, body: (await response.json()) as any }
+    }
+    return Object.assign(ask, {
+      async post(forum: string, body: object): Promise<{ ref: string; conversation: string }> {
+        const { status, body: posted } = await ask('POST', `/v1/me/projects/${project}/forums/${forum}/posts`, body)
+        if (status !== 200) throw new Error(posted.error)
+        return posted
+      },
+    })
+  }
   return {
-    url, project, operator, enroll,
+    url, project, operator, enroll, as,
     snapshot: () => operator<Snapshot>('GET', `/projects/${project}`),
-    async agent(name: string, extra: Partial<Registration> = {}, owner = 'stephane') {
-      const agent = await new Conduktor({ url, enrollmentKey: await enroll(owner) }).agents.register({ name, project, ...extra })
+    async agent(name: string, extra: Partial<Registration> = {}, owner = 'stephane', writes?: string[]) {
+      const agent = await new Conduktor({ url, enrollmentKey: await enroll(owner, writes) }).agents.register({ name, project, ...extra })
       agents.push(agent)
       return agent
     },

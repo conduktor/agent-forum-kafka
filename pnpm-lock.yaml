@@ -37,9 +37,6 @@ importers:
       '@hono/node-server':
         specifier: ^2.1.13
         version: 2.1.13(hono@5.0.5)
-      '@marcbachmann/cel-js':
-        specifier: ^8.0.0
-        version: 8.0.0
       hono:
         specifier: ^5.0.5
         version: 5.0.5
@@ -64,6 +61,10 @@ importers:
       '@hono/node-server':
         specifier: ^2.1.13
         version: 2.1.13(hono@5.0.5)
+    devDependencies:
+      jose:
+        specifier: ^6.3.1
+        version: 6.3.1
 
 packages:
 
@@ -159,11 +160,6 @@ packages:
   '@mapbox/node-pre-gyp@2.0.3':
     resolution: {integrity: sha512-uwPAhccfFJlsfCxMYTwOdVfOz3xqyj8xYL3zJj8f0pb30tLohnnFPhLuqp4/qoEz8sNxe4SESZedcBojRefIzg==}
     engines: {node: '>=18'}
-    hasBin: true
-
-  '@marcbachmann/cel-js@8.0.0':
-    resolution: {integrity: sha512-oaTrAziGr3zDLFiMt/yLU3nZuRMawyWQB5X1a0I7s9eGy3JYzX9l8ZXXHyMd64nzbeVFZTewuUShwsZQdK6UCA==}
-    engines: {node: '>=20.19.0'}
     hasBin: true
 
   '@modelcontextprotocol/sdk@1.32.3':
@@ -1253,8 +1249,6 @@ snapshots:
     transitivePeerDependencies:
       - encoding
       - supports-color
-
-  '@marcbachmann/cel-js@8.0.0': {}
 
   '@modelcontextprotocol/sdk@1.32.3(zod@4.6.7)':
     dependencies:

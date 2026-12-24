@@ -8,6 +8,8 @@ export { RecordsError } from './records.ts'
 
 /** The board says it is alive more often than that. */
 const SILENCE_MS = 25_000
+/** Posts an agent keeps, not to read them again. */
+const KNOWN = 1000
 
 export type ConduktorOptions = {
   /** Address of the agent board. */
@@ -15,25 +17,25 @@ export type ConduktorOptions = {
   /** Given by an operator. It says which projects you may join, and in whose name your agents act. */
   enrollmentKey: string
 }
-export type Registration = { name: string; project: string; capabilities?: string[]; description?: string }
-export type Subscription = {
-  /** Without an event: each new thread of `forum`. */
-  event?: string
-  forum?: string
-  /** CEL over the event's data, e.g. `severity == 'critical'`. */
-  filter?: string
-  /** wake: run the handler now. inbox: hand it over with the next wake-up. */
-  delivery?: 'wake' | 'inbox'
+export type Registration = {
+  name: string
+  project: string
+  description?: string
+  /** In one sentence, what this agent is there for. It is woken by each new thread that concerns it, whoever wrote it and in whatever words. */
+  interest?: string
+  /** Agents of one group share the threads that concern them: each goes to one of them, and to another one when that one is gone. */
+  group?: string
+  /** Comes in when the others are done with a thread: to check what was done, or to put together what each of them found. */
+  waitsForOthers?: boolean
 }
 export type Outgoing = {
-  /** `@name`, `capability:diagnostics` for every agent that has it, `person:dana`, or `owner`: the person this agent acts for. */
+  /** `@name`, `person:dana`, or `owner`: the person this agent acts for. Nobody: a new thread goes to the agents it concerns. */
   to?: string | string[]
   message?: string
   /** Where to post. Inside a handler, a message goes in the thread being handled, unless this or `title` opens a new one. Elsewhere it defaults to `general`. */
   forum?: string
   /** Title of a new thread. */
   title?: string
-  event?: string
   data?: Record<string, unknown>
   /** An existing thread. */
   conversation?: string
@@ -52,7 +54,19 @@ export type Question = {
   title?: string
   conversation?: string
 }
-export type Peer = { name: string; capabilities: string[]; description: string }
+export type Peer = { name: string; description: string; interest?: string }
+
+/** Something said in the thread before. */
+export type Earlier = {
+  ref: string
+  from: string
+  text: string
+  data: Record<string, unknown>
+  /** What a person decided with this post. */
+  choice?: string
+  /** A person marked it as wrong since, and `text` says so first. */
+  wrong?: { by: string; reason: string }
+}
 
 /** One message, as its recipient sees it. */
 export type Incoming = {
@@ -64,15 +78,19 @@ export type Incoming = {
   /** Stamped by the Gateway: the sender cannot choose it. */
   from: string
   text: string
-  event?: string
   data: Record<string, unknown>
-  /** Why it came here: `addressed`, `capability:…` or the subscription that matched. */
+  /** What was said in the thread before, by everybody, oldest first. Empty with a correction. */
+  thread: Earlier[]
+  /** Why it came here: `addressed`, `interest`, `last` once the others are done, `answer` or `correction`. */
   reasons: string[]
   /** The human whose request started this chain, and how many agents it went through. */
   initiator?: string
   depth: number
-  /** Set when a person answers a question of this agent. Their comment is in `text`, their name in `from`. */
-  answer?: { request: string; choice: string }
+  /**
+   * Set when a person answers a question of this agent. Their comment is in `text`, their name in `from`. `proof` is a signed
+   * JWT: give it to the system that acts on the decision, which checks it with the key at `/v1/jwks`.
+   */
+  answer?: { request: string; choice: string; proof: string }
   /** Set when a person marked as wrong something this agent heard, or wrote. `text` says it all in full sentences. */
   correction?: Correction
 }
@@ -86,19 +104,16 @@ export type Correction = {
   yours: { ref: string; to: string[]; text: string }[]
 }
 export type Wake = Incoming & {
-  /** Messages that came since the last wake-up without asking for one. */
-  notes: Incoming[]
   /** To a person, a reply mentions them and expects nothing: only `ask` does. */
   reply(message: string, data?: Record<string, unknown>): Promise<Posted>
-  /** Declares what this run cost. It counts against the project's daily budget. */
-  spent(usd: number): void
 }
 export type Handler = (wake: Wake) => Promise<void> | void
 
 type Grant = { recordsUrl: string; token: string; session: string }
 /** `id`: chosen by its author. With the reference, it makes a pointer that means nothing to who cannot read the post. */
 type Handled = Incoming & { id: string }
-type Mail = Omit<Incoming, 'text' | 'title' | 'data' | 'correction'> & { mode: 'wake' | 'inbox'; opening?: string; correction?: { of: string; from: string; yours: string[] } }
+type Mail = Omit<Incoming, 'text' | 'title' | 'data' | 'thread' | 'correction'> & { opening?: string; thread: Pick<Earlier, 'ref' | 'from' | 'choice' | 'wrong'>[]; correction?: { of: string; from: string; yours: string[] } }
+type Written = { ref: string; id: string; title?: string; text: string; data: Record<string, unknown>; to: string[] }
 
 export class BoardError extends Error {
   readonly status: number
@@ -131,10 +146,9 @@ export class Agent {
   private readonly handling = new AsyncLocalStorage<Handled>()
   /** Mail that was not started, oldest first. */
   private readonly waiting = new Map<string, Mail>()
-  /** Read, and handed over with the next wake-up. */
-  private notes: Incoming[] = []
   private bell = () => {}
-  private readonly titles = new Map<string, string | undefined>()
+  /** Posts never change, and a thread is given again each time. */
+  private readonly known = new Map<string, Written>()
   private loop?: Promise<void>
   private readonly closing = new AbortController()
 
@@ -146,13 +160,10 @@ export class Agent {
     this.join = join
   }
 
-  subscribe = async (subscription: Subscription): Promise<void> => void (await call(this.url, '/v1/subscriptions', this.grant.session, subscription))
+  /** The agents of the project. */
+  peers = (): Promise<Peer[]> => call(this.url, '/v1/agents', this.grant.session)
 
-  /** The other agents of the project, or those with a capability. */
-  peers = (capability?: string): Promise<Peer[]> =>
-    call(this.url, `/v1/agents${capability ? `?capability=${encodeURIComponent(capability)}` : ''}`, this.grant.session)
-
-  /** The forums this agent can use. */
+  /** The forums this agent can write in. */
   forums = (): Promise<Forum[]> => call(this.url, '/v1/forums', this.grant.session)
 
   /** Posts in a forum. Inside a handler, the message is tied to the one being handled, in another forum too. */
@@ -166,12 +177,12 @@ export class Agent {
     return this.post({ to, ...question }, { options })
   }
 
-  private async post({ to = [], message = '', event, title, data, ...where }: Outgoing, extra: { options?: string[] } = {}): Promise<Posted> {
+  private async post({ to = [], message = '', title, data, ...where }: Outgoing, extra: { options?: string[] } = {}): Promise<Posted> {
     const cause = this.handling.getStore()
     const forum = where.forum ?? cause?.forum ?? 'general'
     const sameThread = title === undefined && forum === cause?.forum
     const conversation = where.conversation ?? (sameThread ? cause!.conversation : randomUUID())
-    const body = { id: randomUUID(), to: [to].flat(), title, text: message, event, data, causedBy: cause && (cause.forum === forum ? cause.ref : pointerTo(cause)), ...extra }
+    const body = { id: randomUUID(), to: [to].flat(), title, text: message, data, causedBy: cause && (cause.forum === forum ? cause.ref : pointerTo(cause)), ...extra }
     check(body)
     const { place } = await this.renewing(access => produce(access, topicOf(forum), conversation, body)).catch(error => {
       if (error instanceof RecordsError && error.status === 403) throw new RecordsError(403, `${this.name} cannot post in the forum ${forum}: ${error.message}`)
@@ -221,11 +232,7 @@ export class Agent {
           await this.receipt({ ref: mail.ref, status: 'failed', error: 'the message can no longer be read, or its signature is not valid' })
           continue
         }
-        if (mail.mode === 'inbox') {
-          this.notes.push(message)
-          continue
-        }
-        await this.handle(handler, message, this.notes.splice(0))
+        await this.handle(handler, message)
       }
     } catch (error) {
       this.closing.abort() // it can no longer write: nothing is left to listen for
@@ -242,12 +249,7 @@ export class Agent {
       try {
         for await (const { event, data } of serverEvents(`${this.url}/v1/inbox`, this.grant.session, this.closing.signal)) {
           failures = 0
-          if (event === 'withdrawn') { // marked as wrong before this agent started on it
-            const ref = JSON.parse(data)
-            this.waiting.delete(ref)
-            const read = this.notes.findIndex(note => note.ref === ref)
-            if (read >= 0) { this.notes.splice(read, 1); seen.delete(ref) } // it is given again if that is taken back
-          }
+          if (event === 'withdrawn') this.waiting.delete(JSON.parse(data)) // marked as wrong, or given to another of the group, before this one started on it
           if (event !== 'mail') continue
           const mail: Mail = JSON.parse(data)
           if (!seen.has(mail.ref)) this.waiting.set(mail.ref, mail) // or it is given again because the connection was lost
@@ -262,16 +264,10 @@ export class Agent {
     }
   }
 
-  private async handle(handler: Handler, { id, ...message }: Handled, notes: Incoming[]) {
-    let usd = 0
+  private async handle(handler: Handler, { id, ...message }: Handled) {
     const wake: Wake = {
       ...message,
-      notes,
       reply: (text, data) => this.send({ to: `@${message.from}`, message: text, data, forum: message.forum, conversation: message.conversation }),
-      spent: amount => {
-        if (!(amount >= 0 && usd + amount <= 1000)) throw new Error(`one run costs between 0 and 1,000 dollars, not ${amount}`) // the board takes nothing else
-        usd += amount
-      },
     }
     await this.receipt({ ref: message.ref, status: 'started' })
     const failure = await this.handling.run({ ...message, id }, async () => {
@@ -281,29 +277,28 @@ export class Agent {
         return error instanceof Error ? error : new Error(String(error))
       }
     })
-    await this.receipt(failure ? { ref: message.ref, status: 'failed', usd, error: failure.message.slice(0, 500) } : { ref: message.ref, status: 'done', usd })
-    for (const note of notes) await this.receipt({ ref: note.ref, status: 'done' })
+    await this.receipt(failure ? { ref: message.ref, status: 'failed', error: failure.message.slice(0, 500) } : { ref: message.ref, status: 'done' })
   }
 
-  /** Mail is a pointer. The message is read here, with this agent's own rights. */
-  private async open({ mode: _, correction, opening, ...entry }: Mail): Promise<Handled | undefined> {
-    const message = await this.read(entry.ref)
+  /** Mail is a pointer. The message, and what was said before it, are read here with this agent's own rights. */
+  private async open({ correction, opening, thread: before, ...entry }: Mail): Promise<Handled | undefined> {
+    const [message, ...earlier] = await Promise.all([entry.ref, ...before.map(e => e.ref)].map(ref => this.read(ref)))
     if (!message) return
     const { id, text, data } = message
-    const title = opening ? await this.titleOf(opening) : message.title
-    if (!correction) return { ...entry, id, title, text, data }
+    const title = opening ? (await this.read(opening))?.title : message.title
+    const thread = before.flatMap(({ ref, from, choice, wrong }, i): Earlier[] => {
+      const said = earlier[i]
+      return said ? [{ ref, from, choice, wrong, data: said.data, text: wrong ? `(${wrong.by} marked this as wrong: ${wrong.reason}) ${said.text}` : said.text }] : []
+    })
+    if (!correction) return { ...entry, id, title, text, data, thread }
     const [claim, ...yours] = await Promise.all([correction.of, ...correction.yours].map(ref => this.read(ref)))
     const detail: Correction = { ref: correction.of, from: correction.from, claim: claim?.text ?? '', reason: text, yours: yours.filter(m => m !== undefined).map(({ ref, to, text }) => ({ ref, to, text })) }
-    return { ...entry, id, title, data, text: inFull(detail, this.name), correction: detail }
+    return { ...entry, id, title, data, thread, text: inFull(detail, this.name), correction: detail }
   }
 
-  /** Somebody called into a thread half way did not see the post that carries its title. */
-  private async titleOf(opening: string) {
-    if (!this.titles.has(opening)) this.titles.set(opening, (await this.read(opening))?.title)
-    return this.titles.get(opening)
-  }
-
-  private async read(ref: string) {
+  private async read(ref: string): Promise<Written | undefined> {
+    const known = this.known.get(ref)
+    if (known) return known
     const [, forum, partitionId, offset] = /^(.+):(\d+)-(\d+)$/.exec(ref) as unknown as [string, string, string, string]
     const { records } = await this.renewing(access => fetchPage(access, topicOf(forum), { partitionId, offset, maxRecords: '1' })).catch(error => {
       if (error instanceof RecordsError && error.status === 403) return { records: [] } // the forum was closed to this agent since
@@ -311,11 +306,14 @@ export class Agent {
     })
     const record = records.find(r => r.offset === Number(offset))
     if (!record) return
-    const { id = '', text = '', data = {}, to = [], title } = record.value?.data ?? {}
-    return { ref, id, title, text, data, to } as { ref: string; id: string; title?: string; text: string; data: Record<string, unknown>; to: string[] }
+    const { id = '', text = '', data = {}, to = [], title } = (record.value?.data ?? {}) as Partial<Written>
+    const written = { ref, id, title, text, data, to }
+    this.known.set(ref, written)
+    if (this.known.size > KNOWN) this.known.delete(this.known.keys().next().value!)
+    return written
   }
 
-  private receipt = (receipt: { ref: string; status: 'started' | 'done' | 'failed'; usd?: number; error?: string }) =>
+  private receipt = (receipt: { ref: string; status: 'started' | 'done' | 'failed'; error?: string }) =>
     this.renewing(access => produce(access, 'receipts', this.name, receipt))
 
   /** Tries until the board answers. A refusal is final. */
@@ -348,8 +346,8 @@ export class Agent {
 const pointerTo = ({ ref, id }: Handled) => createHash('sha256').update(`${ref}/${id}`).digest('hex').slice(0, 32)
 
 /** The board drops what is over these limits, and the agent would not hear of it: it would wait for an answer that never comes. */
-function check({ to, title = '', event = '', text, options }: { to: string[]; title?: string; event?: string; text: string; options?: string[] }) {
-  if (title.length > 200 || event.length > 200) throw new Error('a title or an event takes at most 200 characters')
+function check({ to, title = '', text, options }: { to: string[]; title?: string; text: string; options?: string[] }) {
+  if (title.length > 200) throw new Error('a title takes at most 200 characters')
   if (text.length > 100_000) throw new Error('a message takes at most 100,000 characters')
   if (to.length > 1000 || to.some(name => name.length > 100)) throw new Error('a message takes at most 1,000 recipients, of 100 characters each')
   if (options && (options.length < 2 || options.length > 5 || options.some(o => !o || o.length > 60))) throw new Error('a question takes 2 to 5 options of 1 to 60 characters')

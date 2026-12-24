@@ -14,11 +14,19 @@ export function viewer() {
     else { sessionStorage.removeItem('person'); localStorage.setItem('operator', given) }
     history.replaceState(null, '', location.pathname)
   }
-  const person = sessionStorage.getItem('person')
-  return person ? { token: person, api: '/v1/me', personal: true } : { token: localStorage.getItem('operator') ?? '', api: '/operator', personal: false }
+  const person = sessionStorage.getItem('person'), operator = localStorage.getItem('operator') ?? ''
+  return person ? { token: person, api: '/v1/me', personal: true, operator } : { token: operator, api: '/operator', personal: false, operator }
+}
+/** Opens this same page as somebody else. Only whoever has the token of the operator can choose who they are. */
+export async function become(name, operator) {
+  const { path } = await caller(operator)('POST', `/operator/people/${name}/link`)
+  sessionStorage.setItem('person', path.split('#token=')[1])
+  location.reload()
 }
 /** Back to what this browser remembers, if anything. */
 export const leave = () => { sessionStorage.removeItem('person'); location.assign('/') }
+/** The operator again, on this same page. */
+export const stepBack = () => { sessionStorage.removeItem('person'); location.reload() }
 
 export const caller = token => async (method, path, body) => {
   const response = await fetch(path, { method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: body && JSON.stringify(body) })

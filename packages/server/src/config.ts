@@ -1,4 +1,5 @@
 import type { ApiConfig } from './api.ts'
+import type { DeciderConfig } from './decider.ts'
 import type { GatewayConfig } from './gateway.ts'
 
 const { env } = process
@@ -13,6 +14,9 @@ export const gatewayConfig: GatewayConfig = {
   // Resolved by the Gateway, not by this server: it never holds the signing key nor the Vault token
   vault: { uri: 'http://vault:8200', token: '${VAULT_TOKEN}', secretKeyUri: 'secret/data/agent-board#key' },
 }
+
+/** The decision model: Kev on this machine by default (`just kev`), or anything with the same API. */
+export const deciderConfig: DeciderConfig = { url: env.DECIDER_URL ?? 'http://localhost:8009', model: env.DECIDER_MODEL ?? 'kev-latest', key: env.DECIDER_KEY }
 
 export const port = Number(env.BOARD_PORT ?? 4100)
 export const apiConfig: ApiConfig = {

@@ -1,13 +1,16 @@
 import { EventEmitter } from 'node:events'
+import { setTimeout as sleep } from 'node:timers/promises'
+import type { Prove } from './approvals.ts'
+import type { Decide } from './decider.ts'
 import type { GatewayAdmin, LogRecord } from './gateway.ts'
 import { forumOf, TOPICS, TopicReader } from './gateway.ts'
-import { isPerson } from './people.ts'
+import { isPerson, nameOf } from './people.ts'
 import type { Policy } from './policy.ts'
 import { mayUse, policyOf } from './policy.ts'
-import type { Decision, Release } from './route.ts'
-import { BodySchema, nextRelease, route } from './route.ts'
-import type { Agent, RegistryRecord, Subscription } from './state.ts'
-import { ReceiptSchema, applyDecision, applyReceipt, applyRegistry, applyRelease, emptyState, inboxOf, outcomeOf, threadKey } from './state.ts'
+import type { Decision, LogEntry } from './route.ts'
+import { BodySchema, candidates, match, nextHandover, nextLast, nextRelease, route } from './route.ts'
+import type { Agent, RegistryRecord } from './state.ts'
+import { ReceiptSchema, apply, applyReceipt, applyRegistry, emptyState, inboxOf, outcomeOf, threadBefore, wrongOf } from './state.ts'
 import { TopicTail } from './tail.ts'
 import type { OutRecord } from './writer.ts'
 import { ProjectWriter } from './writer.ts'
@@ -17,16 +20,27 @@ const IDLE_MS = 500
 const POLICY_KEY = 'policy'
 /** How many of its own messages an agent is reminded of when it has to correct them. */
 const YOURS = 20
+/** How much of a thread an agent is given with a post: how it began, and the last posts. */
+const EARLIER = 50
+/** How long an agent can be away before another one of its group takes over. */
+const GONE_MS = 10_000
 const agentKey = (name: string) => `agent/${name}`
 
 /** A pointer, not the content: the agent reads the message itself, so the Gateway checks its rights again at that moment. */
-export type Mail = Pick<Decision, 'ref' | 'forum' | 'conversation' | 'event' | 'depth' | 'initiator'> & {
-  from: string; mode: 'wake' | 'inbox'; reasons: string[]; answer?: { request: string; choice: string }
+export type Mail = Pick<Decision, 'ref' | 'forum' | 'conversation' | 'depth' | 'initiator'> & {
+  from: string; reasons: string[]
+  /** `proof`: a signed JWT, for the system that acts on what the person decided. */
+  answer?: { request: string; choice: string; proof: string }
   /** The post that opened the thread, when it is not this one. */
   opening?: string
+  /** What was said in the thread before, oldest first. Not with a correction, which says all there is to know. */
+  thread: { ref: string; from: string; choice?: string; wrong?: { by: string; reason: string } }[]
   /** The message marked as wrong, who wrote it, and what this agent wrote because of it. */
   correction?: { of: string; from: string; yours: string[] }
 }
+
+/** What a project needs from outside of Kafka. */
+export type Services = { decide: Decide; prove: Prove }
 
 /**
  * One project: its state, folded from Kafka, and the single loop that routes its messages.
@@ -35,10 +49,16 @@ export type Mail = Pick<Decision, 'ref' | 'forum' | 'conversation' | 'event' | '
 export class Project {
   readonly name: string
   readonly state = emptyState()
-  /** Agents whose process is listening right now. The only thing here that does not come from Kafka. */
+  /** Agents whose process is listening right now. This does not come from Kafka. */
   readonly connected = new Map<string, number>()
+  private readonly leftAt = new Map<string, number>()
+  /** Threads that the decision model has in hand. */
+  private readonly judging = new Set<string>()
+  /** Why it does not answer, while it does not. New threads wait for it. */
+  undecided?: string
   readonly events = new EventEmitter()
   policy: Policy
+  private readonly services: Services
   private readonly writer: ProjectWriter
   private readonly tail: TopicTail
   /** Read on demand, when the state has to be level with Kafka. */
@@ -52,9 +72,10 @@ export class Project {
   /** Settles when the loop ends, with the error that ended it. */
   finished: Promise<void> = Promise.resolve()
 
-  private constructor(name: string, policy: Policy, writer: ProjectWriter, tail: TopicTail, receipts: TopicReader) {
+  private constructor(name: string, policy: Policy, services: Services, writer: ProjectWriter, tail: TopicTail, receipts: TopicReader) {
     this.name = name
     this.policy = policy
+    this.services = services
     this.writer = writer
     this.tail = tail
     this.receipts = receipts
@@ -69,7 +90,7 @@ export class Project {
     return (await new TopicReader(gateway.config, TOPICS.registry, token).toEnd()).some(r => r.key === POLICY_KEY)
   }
 
-  static async open(gateway: GatewayAdmin, name: string, created?: Policy): Promise<Project> {
+  static async open(gateway: GatewayAdmin, services: Services, name: string, created?: Policy): Promise<Project> {
     const { token } = await gateway.issueToken(name, 'router')
     const writer = new ProjectWriter(gateway.config, name, token)
     if (created) await writer.ensureTopics(created.forums)
@@ -86,13 +107,9 @@ export class Project {
       const forums = await writer.ensureTopics(policy.forums)
 
       tail = new TopicTail(gateway.config, name, token)
-      const project = new Project(name, policy, writer, tail, reader(TOPICS.receipts))
+      const project = new Project(name, policy, services, writer, tail, reader(TOPICS.receipts))
       for (const { key, value } of registry) if (key !== POLICY_KEY) applyRegistry(project.state, { key, value } as RegistryRecord)
-      for (const { value } of decisions) {
-        const entry = value as Decision | Release
-        if (entry.type === 'release') applyRelease(project.state, entry)
-        else applyDecision(project.state, entry)
-      }
+      for (const { value } of decisions) apply(project.state, value as LogEntry)
       if (created) await project.savePolicy(created)
       await project.catchUp()
       await project.tail.start([...forums, TOPICS.receipts])
@@ -116,8 +133,9 @@ export class Project {
       await this.exclusive(async () => {
         this.foldReceipts(arrived.filter(a => a.topic === TOPICS.receipts).map(a => a.record))
         await this.routeAll(arrived.flatMap(({ topic, record }) => { const forum = forumOf(topic); return forum ? [{ ...record, forum }] : [] }))
-        await this.releaseHeld()
+        await this.moveOn()
       })
+      this.judge()
     }
   }
 
@@ -146,25 +164,76 @@ export class Project {
       if (this.state.decisions.has(record.ref)) continue // routed before a restart
       const incoming = { ref: record.ref, forum: record.forum, at: record.at, sender: record.sender, conversation: record.key, value: record.value }
       const decision = route(this.state, this.policy, incoming, Date.now())
-      applyDecision(this.state, decision)
+      apply(this.state, decision)
       out.push({ topic: TOPICS.decisions, key: record.ref, value: decision })
       decided.push(decision)
     }
     await this.writer.write(out)
     // Nobody is woken before the decision is on record
     for (const { ref, deliveries, correction } of decided) {
-      for (const { agent, mode } of deliveries) if (mode === 'wake' || mode === 'inbox') this.ring(agent, ref)
+      for (const { agent, mode } of deliveries) if (mode === 'wake') this.ring(agent, ref)
       if (correction) this.follow(correction.of)
     }
     if (out.length > 0) this.events.emit('change')
   }
 
-  private async releaseHeld() {
-    for (let release; (release = nextRelease(this.state, this.policy, Date.now())); ) {
-      applyRelease(this.state, release)
-      await this.writer.write([{ topic: TOPICS.decisions, key: release.ref, value: release }])
-      if (!isPerson(release.agent)) this.ring(release.agent, release.ref)
-      this.events.emit('change')
+  /** What becomes due without a new post: a cap that has room again, a thread that is over, an agent that is gone. */
+  private async moveOn() {
+    const isThere = (agent: string) => this.connected.has(agent)
+    const isGone = (agent: string) => !isThere(agent) && Date.now() - Math.max(this.leftAt.get(agent) ?? 0, this.opened, this.state.agents.get(agent)!.registeredAt) > GONE_MS
+    for (;;) {
+      const now = Date.now()
+      const entry = nextRelease(this.state, this.policy, now) ?? nextLast(this.state, this.policy, now) ?? nextHandover(this.state, this.policy, now, isThere, isGone)
+      if (!entry) return
+      await this.record(entry)
+      if (entry.type === 'handover') this.events.emit(`withdrawn:${entry.from}`, entry.ref)
+      const agent = entry.type === 'handover' ? entry.to : entry.agent
+      if (!isPerson(agent)) this.ring(agent, entry.ref)
+    }
+  }
+
+  private async record(entry: LogEntry) {
+    await this.writer.write([{ topic: TOPICS.decisions, key: entry.ref, value: entry }])
+    apply(this.state, entry)
+    this.events.emit('change')
+  }
+
+  /**
+   * Asks the decision model who the new threads concern. Beside the loop, which goes on routing meanwhile. While the model
+   * does not answer, threads wait for it: waking everybody instead would be worse than waking them late.
+   */
+  private judge() {
+    for (const ref of this.state.unjudged) {
+      const post = this.state.messages.get(ref)
+      if (!post || this.judging.has(ref)) continue // after a restart, a post can be read later than the decision about it
+      this.judging.add(ref)
+      void this.scoresFor(ref, post).then(scores => scores && this.exclusive(async () => {
+        const entry = match(this.state, this.policy, ref, scores, Date.now(), agent => this.connected.has(agent))
+        await this.record(entry)
+        for (const delivery of entry.deliveries) if (outcomeOf(this.state, ref, delivery) === 'waiting') this.ring(delivery.agent, ref)
+      })).catch(() => {}).finally(() => this.judging.delete(ref)) // not on record: the loop comes back to it
+    }
+  }
+
+  /** How likely each of the last threads is to concern an agent with this interest: to find the right words before it is woken for nothing. */
+  tryInterest = (interest: string, last = 30) => Promise.all([...this.state.threads.values()].slice(-last).map(async ([ref]) => {
+    const { title, text } = this.state.messages.get(ref!)!
+    const { it } = await this.services.decide({ title, text }, { it: interest })
+    return { ref: ref!, title: title ?? text.slice(0, 80), score: it! }
+  }))
+
+  private async scoresFor(ref: string, post: { title?: string; text: string }): Promise<Record<string, number> | undefined> {
+    for (let wait = 500; !this.closed; wait = Math.min(wait * 2, 10_000)) {
+      const interests = Object.fromEntries(candidates(this.state, this.policy, this.state.decisions.get(ref)!).map(a => [a.name, a.interest!]))
+      try {
+        const scores = await this.services.decide(post, interests)
+        this.undecided = undefined
+        return scores
+      } catch (error) {
+        const reason = (error as Error).message
+        if (this.undecided !== reason) { this.undecided = reason; this.events.emit('change') }
+        await sleep(wait)
+      }
     }
   }
 
@@ -185,11 +254,21 @@ export class Project {
   private ring = (agent: string, ref: string) => void this.events.emit(`mail:${agent}`, this.mail(agent, ref))
 
   private mail(agent: string, ref: string): Mail {
-    const { decisions, resting, threads } = this.state
-    const { forum, conversation, sender, event, deliveries, depth, initiator, answer, correction } = decisions.get(ref)!
-    const { mode, reasons } = deliveries.find(d => d.agent === agent)!
-    const opening = threads.get(threadKey(forum, conversation))
-    return { ref, forum, conversation, opening: opening === ref ? undefined : opening, from: sender, event, mode: mode === 'inbox' ? 'inbox' : 'wake', reasons, depth, initiator, answer,
+    const { decisions, messages, resting } = this.state
+    const { forum, conversation, sender, deliveries, depth, initiator, answer, correction, receivedAt, at } = decisions.get(ref)!
+    const { reasons } = deliveries.find(d => d.agent === agent)!
+    const before = threadBefore(this.state, ref)
+    return {
+      ref, forum, conversation, from: sender, reasons, depth, initiator,
+      opening: before[0],
+      thread: (correction ? [] : [...before.slice(0, 1), ...before.slice(1).slice(1 - EARLIER)]).map(earlier => {
+        const wrong = wrongOf(this.state, earlier)
+        return { ref: earlier, from: decisions.get(earlier)!.sender, choice: decisions.get(earlier)!.answer?.choice, wrong: wrong && { by: wrong.by, reason: wrong.reason } }
+      }),
+      answer: answer && { ...answer, proof: this.services.prove({
+        project: this.name, agent, ref, by: nameOf(sender), choice: answer.choice, at: receivedAt ?? at,
+        question: messages.get(answer.request)?.text ?? '', data: messages.get(answer.request)?.data ?? {},
+      }) },
       correction: correction && {
         of: correction.of, from: decisions.get(correction.of)!.sender,
         yours: [...resting].filter(([message, by]) => by.has(ref) && decisions.get(message)?.sender === agent).map(([message]) => message).slice(-YOURS),
@@ -199,7 +278,7 @@ export class Project {
 
   private index({ ref, forum, at, sender, key, value }: LogRecord & { forum: string }) {
     const body = BodySchema.safeParse(value).data
-    this.state.messages.set(ref, { ref, forum, at, sender, conversation: key, title: body?.title, event: body?.event, to: body?.to ?? [], text: body?.text ?? '', data: body?.data ?? {} })
+    this.state.messages.set(ref, { ref, forum, at, sender, conversation: key, title: body?.title, to: body?.to ?? [], text: body?.text ?? '', data: body?.data ?? {} })
   }
 
   /** Brings the receipts level with Kafka. */
@@ -231,13 +310,6 @@ export class Project {
       this.events.emit('change')
     })
 
-  saveSubscription = (subscription: Subscription) =>
-    this.exclusive(async () => {
-      const key = `subscription/${subscription.agent}/${subscription.id}`
-      await this.saveRegistry(key, { type: 'subscription', ...subscription })
-      applyRegistry(this.state, { key, value: { type: 'subscription', ...subscription } })
-    })
-
   /** Hands an agent its inbox, then each new mail as it is decided, and what it should not start on any more. Returns how to stop. */
   openInbox = (agent: string, deliver: (mail: Mail) => void, withdraw: (ref: string) => void): Promise<() => void> =>
     this.exclusive(async () => {
@@ -260,7 +332,10 @@ export class Project {
   private listening(agent: string, change: 1 | -1) {
     const count = (this.connected.get(agent) ?? 0) + change
     if (count > 0) this.connected.set(agent, count)
-    else this.connected.delete(agent)
+    else {
+      this.connected.delete(agent)
+      this.leftAt.set(agent, Date.now())
+    }
     this.events.emit('change')
   }
 

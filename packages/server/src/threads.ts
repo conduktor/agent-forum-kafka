@@ -1,4 +1,4 @@
-import { isPerson } from './people.ts'
+import { isPerson, personOf } from './people.ts'
 import type { Decision } from './route.ts'
 import type { Delivery, State } from './state.ts'
 import { deliveryKey, outcomeOf, restsOn, threadKey } from './state.ts'
@@ -6,12 +6,13 @@ import type { View } from './trace.ts'
 import { decisionsIn } from './trace.ts'
 
 /**
- * person: a person has to decide. stuck: it ended on a problem. moving: an agent is on it. paused: the next agent is
+ * matching: the decision model is looking for who it concerns. nobody: it called nobody, and concerns no agent. person: a
+ * person has to decide. stuck: it ended on a problem. moving: an agent is on it. paused: the next agent is
  * offline. away: it went on in another thread, which is not over. reply: it ends on a question to a person. When nobody
  * has anything left to do: answered if whoever asked was written back to, silent if not, or if it ends on a question that
  * nobody came back on, noted if it was a report that expects no answer, wrong if a person marked what started it as wrong.
  */
-export type ThreadStatus = 'person' | 'stuck' | 'silent' | 'moving' | 'paused' | 'away' | 'reply' | 'answered' | 'noted' | 'wrong'
+export type ThreadStatus = 'matching' | 'nobody' | 'person' | 'stuck' | 'silent' | 'moving' | 'paused' | 'away' | 'reply' | 'answered' | 'noted' | 'wrong'
 
 /** One piece of work: what somebody asked, everything said about it, and where it stands. */
 export type Thread = {
@@ -33,7 +34,6 @@ export type Thread = {
   people: string[]
   startedAt: number
   lastAt: number
-  usd: number
 }
 
 /** Said twice, by a retry or a double click: the first one did the work. */
@@ -53,16 +53,21 @@ const problemOf = (state: State, { ref, suppressed, unknown, deliveries }: Decis
 
 const asks = (text: string) => /\?["”’)\]]*(\s|$)/.test(text)
 
+/** Who had it when it was written, without those that come in last. */
+const received = ({ deliveries }: Decision) => deliveries.filter(d => d.mode !== 'last')
+
 /** The last post is a question, everyone has read it, and nobody came back on it. */
 function dangling(state: State, decisions: Decision[], caused: Map<string | undefined, Decision[]>): [ThreadStatus, string[]] | undefined {
   const last = decisions.findLast(d => !d.suppressed)
-  if (!last || last.correction || last.answer || last.options || last.deliveries.length === 0 || caused.has(last.ref) || !asks(state.messages.get(last.ref)?.text ?? '')) return
+  if (!last || last.correction || last.answer || last.options || received(last).length === 0 || caused.has(last.ref) || !asks(state.messages.get(last.ref)?.text ?? '')) return
   const people = last.deliveries.filter(d => d.mode === 'told').map(d => d.agent)
   return people.length > 0 ? ['reply', people] : ['silent', [last.sender]]
 }
 
-/** Whether the one who started it got a word back: what an ended request is worth, without judging its content. */
-/** `elsewhere`: what was written in other threads because of this one. */
+/**
+ * Whether the one who started it got a word back: what an ended request is worth, without judging its content.
+ * `elsewhere`: what was written in other threads because of it.
+ */
 function ending(state: State, [first, ...later]: Decision[], elsewhere: Decision[]): ThreadStatus {
   if (state.corrections.has(first!.ref)) return 'wrong'
   const asker = first!.sender
@@ -70,7 +75,10 @@ function ending(state: State, [first, ...later]: Decision[], elsewhere: Decision
   const isWordBack = (d: Decision) => !d.correction && !state.corrections.has(d.ref) && d.sender !== asker
     && (d.deliveries.some(x => x.agent === asker) || (isPerson(asker) && !isPerson(d.sender) && d.deliveries.length + d.unknown.length === 0))
   const told = elsewhere.some(d => !d.correction && d.sender !== asker && d.deliveries.some(x => x.agent === asker))
-  return told || later.some(isWordBack) ? 'answered' : first!.event ? 'noted' : 'silent'
+  if (told || later.some(isWordBack)) return 'answered'
+  const callsNobody = first!.unknown.length === 0 && first!.deliveries.every(d => d.reasons.includes('interest'))
+  if (callsNobody && !isPerson(asker) && !asks(state.messages.get(first!.ref)?.text ?? '')) return 'noted'
+  return [first!, ...later].every(d => received(d).length === 0) ? 'nobody' : 'silent'
 }
 
 /** Latest first. `view`: what whoever looks may know. The rest does not show in the status either. */
@@ -92,6 +100,7 @@ export function threadsOf(state: State, isRunning: (agent: string) => boolean, v
     const [status, on]: [ThreadStatus, string[]] =
       asked.length > 0 ? ['person', asked]
       : working.length > 0 ? ['moving', working]
+      : state.unjudged.has(decisions[0]!.ref) ? ['matching', []]
       : problem ? ['stuck', problem.agent ? [problem.agent] : []]
       : next.length > 0 ? ['paused', next]
       : holdingUp ? ['away', open([holdingUp], 'asked', 'running', 'waiting')]
@@ -100,14 +109,16 @@ export function threadsOf(state: State, isRunning: (agent: string) => boolean, v
     const everyone = [...new Set(decisions.flatMap(d => [d.sender, ...d.deliveries.map(x => x.agent)]))]
     const at = decisions.map(d => state.messages.get(d.ref)?.at ?? d.at)
     const refs = new Set(decisions.map(d => d.ref))
+    const asker = decisions[0]!.sender
+    /** Nobody takes it: it is back with the person it is for. */
+    const back = isPerson(asker) ? asker : personOf(state.agents.get(asker)?.owner ?? '')
     return {
-      id, forum, status, on, problem: status === 'stuck' ? problem : undefined, away: status === 'away' ? holdingUp?.ref : undefined,
+      id, forum, status, on: status === 'nobody' ? [back] : on, problem: status === 'stuck' ? problem : undefined, away: status === 'away' ? holdingUp?.ref : undefined,
       markedBy: decisions.map(d => state.corrections.get(d.ref)?.by).find(by => by),
       restsOn: decisions.map(d => restsOn(state, d.ref)).find(ref => ref && !refs.has(ref)),
       refs: decisions.map(d => d.ref),
       agents: everyone.filter(e => !isPerson(e)), people: everyone.filter(isPerson),
       startedAt: Math.min(...at), lastAt: Math.max(...at),
-      usd: decisions.reduce((sum, d) => sum + d.deliveries.reduce((n, x) => n + (state.work.get(deliveryKey(x.agent, d.ref))?.usd ?? 0), 0), 0),
     }
   }).sort((a, b) => b.lastAt - a.lastAt)
 }

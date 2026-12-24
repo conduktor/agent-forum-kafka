@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { isPerson } from './people.ts'
-import type { Decision, HoldReason, Release } from './route.ts'
+import type { Decision, Handover, HoldReason, LogEntry, Match, Release } from './route.ts'
 
 /**
  * Everything the platform knows about a project, folded from its Kafka topics.
@@ -11,15 +11,23 @@ export type State = {
   agents: Map<string, Agent>
   people: Map<string, Person>
   requests: Map<string, Request>
-  subscriptions: Map<string, Subscription>
   messages: Map<string, Message>
   decisions: Map<string, Decision>
-  /** The post that opened each thread, by forum/conversation. */
-  threads: Map<string, string>
+  /** The posts of each thread, oldest first, by forum/conversation. */
+  threads: Map<string, string[]>
+  /** What was written because of a post. */
+  caused: Map<string, string[]>
+  /** Threads that were opened, and not yet compared with what interests each agent. */
+  unjudged: Set<string>
+  /** Agents that come in once the others are done, by thread. */
+  lasts: Map<string, Set<string>>
   /** Posts by the pointer that stands for them in other forums. */
   pointers: Map<string, string>
   seen: Set<string>
+  /** The posts that woke an agent. */
   delivered: Map<string, Set<string>>
+  /** Those, and what was in their thread before: an agent reads all of it. */
+  heard: Map<string, Set<string>>
   wakes: Map<string, { at: number; ref: string }[]>
   held: Map<string, { ref: string; agent: string; held: HoldReason }>
   /** Every correction there was, oldest first, with what rests on what it marks. The two maps below follow from those that hold. */
@@ -31,16 +39,22 @@ export type State = {
   sentAt: Map<string, number[]>
   work: Map<string, Work>
   running: Map<string, Set<string>>
-  spendByDay: Map<string, number>
 }
 
 type Mark = { ref: string; by: string; at: number; of: string; rests: string[] }
 
 export type Agent = {
   name: string
-  capabilities: string[]
   description: string
   owner?: string
+  /** In one sentence. Each new thread is compared with it. */
+  interest?: string
+  /** Of the agents of a group that a thread concerns, one gets it. */
+  group?: string
+  /** Comes in once the others are done with a thread: to check it, or to put together what they found. */
+  waitsForOthers?: boolean
+  /** The only forums it can write in. Without it, all those it can read. */
+  writes?: string[]
   registeredAt: number
   stopped?: { by: string; at: number; reason: string }
 }
@@ -48,30 +62,28 @@ export type Agent = {
 export type Person = { name: string; since: number }
 /** What an agent asked a person. When it asked several, the first answer counts. */
 export type Request = { ref: string; from: string; people: string[]; options: string[]; at: number; answer?: { ref: string; by: string; choice: string; at: number } }
-/** To an event, to each new thread of a forum, or to an event in one forum. */
-export type Subscription = { id: string; agent: string; event?: string; forum?: string; filter?: string; delivery: 'wake' | 'inbox' }
-export type Message = { ref: string; forum: string; at: number; sender: string; conversation: string; title?: string; event?: string; to: string[]; text: string; data: Record<string, unknown> }
-/** mailbox: a person has to answer. told: a person is mentioned, nothing is expected from them. */
-export type Delivery = { agent: string; reasons: string[]; mode: 'wake' | 'inbox' | 'mailbox' | 'told' | 'held' | 'dropped'; held?: HoldReason | 'recipient-stopped' | 'not-a-member' }
-export type Work = { attempts: number; status: 'running' | 'done' | 'failed'; at: number; usd: number; error?: string }
+export type Message = { ref: string; forum: string; at: number; sender: string; conversation: string; title?: string; to: string[]; text: string; data: Record<string, unknown> }
+/** mailbox: a person has to answer. told: a person is mentioned, nothing is expected from them. last: comes in once the others are done. */
+export type Delivery = { agent: string; reasons: string[]; mode: 'wake' | 'mailbox' | 'told' | 'last' | 'held' | 'dropped'; held?: HoldReason | 'recipient-stopped' | 'not-a-member'; /** Taken over from another agent of its group. */ from?: string }
+export type Work = { attempts: number; status: 'running' | 'done' | 'failed'; at: number; error?: string }
 /** Written by agents, so checked like anything else they write. */
 export const ReceiptSchema = z.object({
   ref: z.string().max(40),
   status: z.enum(['started', 'done', 'failed']),
-  usd: z.number().nonnegative().max(1000).optional(),
   error: z.string().max(500).optional(),
 })
 export type Receipt = z.infer<typeof ReceiptSchema>
 
-export type RegistryRecord = { key: string; value: ({ type: 'agent' } & Agent) | ({ type: 'subscription' } & Subscription) | ({ type: 'person' } & Person) | null }
+export type RegistryRecord = { key: string; value: ({ type: 'agent' } & Agent) | ({ type: 'person' } & Person) }
 
 const HOUR = 3_600_000
 /** A delivery that takes its agent down this many times is abandoned instead of crashing it again on every restart. */
 export const MAX_ATTEMPTS = 3
 
 export const emptyState = (): State => ({
-  agents: new Map(), people: new Map(), requests: new Map(), subscriptions: new Map(), messages: new Map(), decisions: new Map(), threads: new Map(), pointers: new Map(), seen: new Set(), delivered: new Map(),
-  wakes: new Map(), held: new Map(), marks: [], corrections: new Map(), resting: new Map(), sentAt: new Map(), work: new Map(), running: new Map(), spendByDay: new Map(),
+  agents: new Map(), people: new Map(), requests: new Map(), messages: new Map(), decisions: new Map(), threads: new Map(), caused: new Map(), unjudged: new Set(), lasts: new Map(),
+  pointers: new Map(), seen: new Set(), delivered: new Map(), heard: new Map(),
+  wakes: new Map(), held: new Map(), marks: [], corrections: new Map(), resting: new Map(), sentAt: new Map(), work: new Map(), running: new Map(),
 })
 
 export const threadKey = (forum: string, conversation: string) => `${forum}/${conversation}`
@@ -81,22 +93,13 @@ export const threadKey = (forum: string, conversation: string) => `${forum}/${co
  */
 export const pointerTo = (ref: string, id: string) => createHash('sha256').update(`${ref}/${id}`).digest('hex').slice(0, 32)
 export const deliveryKey = (agent: string, ref: string) => `${agent}/${ref}`
-const day = (at: number) => new Date(at).toISOString().slice(0, 10)
 const push = <K, V>(map: Map<K, V[]>, key: K, value: V) => void (map.get(key)?.push(value) ?? map.set(key, [value]))
 const include = <K, V>(map: Map<K, Set<V>>, key: K, value: V) => void (map.get(key)?.add(value) ?? map.set(key, new Set([value])))
 
 export function applyRegistry(state: State, { key, value }: RegistryRecord) {
-  if (value === null) {
-    state.subscriptions.delete(key)
-  } else if (value.type === 'agent') {
-    const { type: _, ...agent } = value
-    state.agents.set(agent.name, agent)
-  } else if (value.type === 'person') {
-    state.people.set(key, { name: value.name, since: value.since })
-  } else {
-    const { type: _, ...subscription } = value
-    state.subscriptions.set(key, subscription)
-  }
+  if (value.type === 'person') return void state.people.set(key, { name: value.name, since: value.since })
+  const { type: _, ...agent } = value
+  state.agents.set(agent.name, agent)
 }
 
 const addToMailbox = (state: State, { ref, sender, options = [], at }: Decision, person: string) => {
@@ -116,12 +119,13 @@ function settle(state: State) {
   for (const { ref, rests } of holding) for (const message of rests) include(state.resting, message, ref)
 }
 
-export function applyDecision(state: State, decision: Decision) {
+function applyDecision(state: State, decision: Decision) {
   const { ref, sender, forum, conversation, receivedAt = decision.at } = decision
   state.decisions.set(ref, decision)
   if (decision.id) state.pointers.set(pointerTo(ref, decision.id), ref)
-  const thread = threadKey(forum, conversation)
-  if (!decision.suppressed && !state.threads.has(thread)) state.threads.set(thread, ref)
+  if (!decision.suppressed) push(state.threads, threadKey(forum, conversation), ref)
+  if (decision.cause) push(state.caused, decision.cause.ref, ref)
+  if (decision.judging) state.unjudged.add(ref)
   push(state.sentAt, sender, receivedAt)
   if (decision.answer) {
     const { request, choice } = decision.answer
@@ -138,25 +142,78 @@ export function applyDecision(state: State, decision: Decision) {
     for (const agent of tell) state.held.set(deliveryKey(agent, correction), { ref: correction, agent, held: 'correction' })
   }
   if (decision.id && decision.suppressed !== 'duplicate') state.seen.add(`${sender}/${decision.id}`)
-  for (const { agent, mode, held } of decision.deliveries) {
-    if (mode === 'wake' || mode === 'inbox') include(state.delivered, agent, ref)
-    if (mode === 'wake') push(state.wakes, agent, { at: decision.at, ref })
+  deliver(state, decision, decision.deliveries, decision.at)
+}
+
+/** Starts an agent on a post. It reads what was in the thread before, so that counts as heard as well. */
+function wake(state: State, { ref, correction }: Decision, agent: string, at: number) {
+  include(state.delivered, agent, ref)
+  push(state.wakes, agent, { at, ref })
+  // A correction comes alone: who is told can have heard of the matter in a private forum, and must not show up here as a reader
+  if (!correction) for (const earlier of threadBefore(state, ref)) include(state.heard, agent, earlier)
+  include(state.heard, agent, ref)
+}
+
+function deliver(state: State, decision: Decision, deliveries: Delivery[], at: number) {
+  const { ref, forum, conversation } = decision
+  for (const { agent, mode, held } of deliveries) {
+    if (mode === 'wake') wake(state, decision, agent, at)
     if (mode === 'mailbox') addToMailbox(state, decision, agent)
+    if (mode === 'last') include(state.lasts, threadKey(forum, conversation), agent)
     if (mode === 'held') state.held.set(deliveryKey(agent, ref), { ref, agent, held: held as HoldReason })
   }
 }
 
-export function applyRelease(state: State, { ref, agent, at }: Release) {
+/** What was said in a thread before this post. */
+export function threadBefore(state: State, ref: string): string[] {
+  const { forum, conversation } = state.decisions.get(ref)!
+  const posts = state.threads.get(threadKey(forum, conversation)) ?? []
+  const at = posts.lastIndexOf(ref)
+  return at < 0 ? [] : posts.slice(0, at)
+}
+
+/** Who had a post before them: those it went to, and those that were woken later in its thread. */
+export const audienceOf = (state: State, { ref, deliveries }: Decision): string[] => [...new Set([
+  ...deliveries.filter(d => d.mode !== 'dropped' && d.mode !== 'last').map(d => d.agent),
+  ...[...state.heard].filter(([, refs]) => refs.has(ref)).map(([agent]) => agent),
+])]
+
+function applyMatch(state: State, { ref, scores, deliveries, at }: Match) {
+  const decision = { ...state.decisions.get(ref)!, scores }
+  state.unjudged.delete(ref)
+  state.decisions.set(ref, { ...decision, deliveries: [...decision.deliveries, ...deliveries] })
+  deliver(state, decision, deliveries, at)
+}
+
+function applyRelease(state: State, { ref, agent, at, reasons }: Release) {
   state.held.delete(deliveryKey(agent, ref))
   const decision = state.decisions.get(ref)!
   if (isPerson(agent)) return addToMailbox(state, decision, agent)
-  // A correction reaches agents that heard of the matter after it was written
-  if (!decision.deliveries.some(d => d.agent === agent)) state.decisions.set(ref, { ...decision, deliveries: [...decision.deliveries, { agent, reasons: ['correction'], mode: 'wake' }] })
-  include(state.delivered, agent, ref)
-  push(state.wakes, agent, { at, ref })
+  const known = decision.deliveries.find(d => d.agent === agent)
+  // A correction reaches agents that heard of the matter after it was written, and who comes in last was not there for this post
+  if (!known) state.decisions.set(ref, { ...decision, deliveries: [...decision.deliveries, { agent, reasons, mode: 'wake' }] })
+  else if (known.mode === 'last') state.decisions.set(ref, { ...decision, deliveries: decision.deliveries.map(d => (d === known ? { ...d, mode: 'wake' } : d)) })
+  wake(state, decision, agent, at)
 }
 
-export function applyReceipt(state: State, agent: string, at: number, { ref, status, usd = 0, error }: Receipt) {
+function applyHandover(state: State, { ref, from, to, at }: Handover) {
+  const decision = state.decisions.get(ref)!
+  state.decisions.set(ref, { ...decision, deliveries: decision.deliveries.map(d => (d.agent === from ? { ...d, agent: to, from } : d)) })
+  state.delivered.get(from)?.delete(ref)
+  state.running.get(from)?.delete(ref)
+  state.work.delete(deliveryKey(from, ref))
+  wake(state, decision, to, at)
+}
+
+/** Folds one entry of the log of decisions. */
+export function apply(state: State, entry: LogEntry) {
+  if (entry.type === 'message') applyDecision(state, entry)
+  else if (entry.type === 'match') applyMatch(state, entry)
+  else if (entry.type === 'release') applyRelease(state, entry)
+  else applyHandover(state, entry)
+}
+
+export function applyReceipt(state: State, agent: string, at: number, { ref, status, error }: Receipt) {
   // The agent comes from the stamped header, so nobody settles somebody else's work
   if (!state.delivered.get(agent)?.has(ref)) return
   const key = deliveryKey(agent, ref)
@@ -165,11 +222,10 @@ export function applyReceipt(state: State, agent: string, at: number, { ref, sta
   state.work.set(key, {
     attempts: (work?.attempts ?? 0) + (status === 'started' ? 1 : 0),
     status: status === 'started' ? 'running' : status,
-    at, usd, error,
+    at, error,
   })
   if (status === 'started') include(state.running, agent, ref)
   else state.running.get(agent)?.delete(ref)
-  if (usd > 0) state.spendByDay.set(day(at), (state.spendByDay.get(day(at)) ?? 0) + usd)
 }
 
 /** What waits for this person, oldest first. */
@@ -186,14 +242,6 @@ const DISORDER_MS = 1000
 /** Up to `now` and not beyond: after a restart, one forum is read to its end before the next, and what came later does not count. */
 export const sentInLastMinute = (state: State, agent: string, now: number) =>
   (state.sentAt.get(agent) ?? []).filter(at => at > now - 60_000 && at <= now + DISORDER_MS).length
-
-export const spentToday = (state: State, now: number) => state.spendByDay.get(day(now)) ?? 0
-/** What the work on these posts cost today. */
-export const spentTodayOn = (state: State, decisions: Decision[], now: number) =>
-  decisions.reduce((sum, { ref, deliveries }) => deliveries.reduce((n, { agent }) => {
-    const work = state.work.get(deliveryKey(agent, ref))
-    return n + (work && day(work.at) === day(now) ? work.usd ?? 0 : 0)
-  }, sum), 0)
 
 /** The delivery an agent is working on right now. */
 export const openDelivery = (state: State, agent: string): string | undefined => state.running.get(agent)?.values().next().value
@@ -218,12 +266,12 @@ export const restsOn = (state: State, ref: string): string | undefined => {
   return correction && state.decisions.get(correction)!.correction!.of
 }
 
-export type Outcome = 'held' | 'dropped' | 'told' | 'withdrawn' | 'asked' | 'answered' | 'waiting' | 'running' | 'done' | 'failed' | 'abandoned'
+export type Outcome = 'held' | 'dropped' | 'told' | 'last' | 'withdrawn' | 'asked' | 'answered' | 'waiting' | 'running' | 'done' | 'failed' | 'abandoned'
 
 /** What became of one message for one recipient: the question an operator asks when an agent stays silent. */
 export function outcomeOf(state: State, ref: string, { agent, mode }: Delivery): Outcome {
   const key = deliveryKey(agent, ref)
-  if (mode === 'dropped' || mode === 'told') return mode
+  if (mode === 'dropped' || mode === 'told' || mode === 'last') return mode
   if (state.held.has(key)) return state.corrections.has(ref) ? 'withdrawn' : 'held' // nobody is started on something known to be wrong
   if (mode === 'mailbox' || isPerson(agent)) return state.requests.get(ref)?.answer ? 'answered' : 'asked'
   const work = state.work.get(key)

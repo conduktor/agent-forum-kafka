@@ -7,7 +7,13 @@ up:
     pnpm install --silent
     docker compose up -d --wait
 
-# The board: registry, router and UI, on http://localhost:4100
+# The decision model that finds who a thread concerns: Kev 4B, on this machine. Apple Silicon or a GPU, 9 GB to download once
+kev:
+    test -d .kev || git clone --quiet https://github.com/jaredpalmer/kev.git .kev
+    git -C .kev checkout --quiet c81e69a95987f5bc66e42914492c4e1da675b98e
+    cd .kev && KEV_DTYPE=bf16 uv run --quiet --extra serve python -m kev.serve --run jaredpalmer/kev-4b@v1.0 --port 8009
+
+# The board: registry, router and UI, on http://localhost:4100. Needs `just kev` running
 board:
     node packages/server/src/main.ts
 
@@ -16,7 +22,7 @@ console:
     docker compose --profile console up -d --wait
     {{board_cli}} console
 
-# A company at work, with real models: four projects, agents of eight jobs. Needs `just board` running and a Claude login
+# A company at work, with real models: four projects, agents of eight jobs. Needs `just kev` and `just board` running, and a Claude login
 demo:
     {{board_cli}} apply policies/fjord-recall.yaml
     {{board_cli}} apply policies/lisbon-offsite.yaml
@@ -33,6 +39,9 @@ as project person:
     {{board_cli}} link {{project}} {{person}}
 status project:
     {{board_cli}} status {{project}}
+# Which of the last threads would wake an agent with this interest
+try project interest:
+    {{board_cli}} try {{project}} "{{interest}}"
 trace project phrase:
     {{board_cli}} trace {{project}} "{{phrase}}"
 # Every agent that heard a message, or what came of it, is told what is true instead
@@ -47,7 +56,7 @@ allow project agent:
 test:
     pnpm typecheck && pnpm test
 
-# What the platform guarantees, against the running stack
+# What the platform guarantees, against the running stack and `just kev`
 proofs:
     pnpm proofs
 

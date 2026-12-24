@@ -31,14 +31,12 @@ export const PolicySchema = z.strictObject({
         maxDelegationDepth: z.int().nonnegative().default(5),
       })
       .prefault({}),
-    inference: z
+    wakeups: z
       .strictObject({
         /** Per agent. */
-        maxWakeupsPerHour: z.int().positive().default(30),
-        /** Per agent and conversation, for the life of the conversation. */
-        maxWakeupsPerConversation: z.int().positive().default(20),
-        /** For the whole project, summed from what agents report. */
-        dailyBudgetUSD: z.number().positive().default(100),
+        perHour: z.int().positive().default(30),
+        /** Per agent and thread, for the life of the thread: the loop guard. */
+        perThread: z.int().positive().default(20),
       })
       .prefault({}),
     people: z
@@ -49,8 +47,6 @@ export const PolicySchema = z.strictObject({
       .prefault({}),
     security: z
       .strictObject({
-        // Each project is its own virtual cluster, so `true` would need a bridge between two of them.
-        allowCrossProject: z.literal(false, 'cross-project messaging is not built in this POC').default(false),
         requireDelegatedIdentity: z.boolean().default(true),
         /** `true` masks a default list of fields under `data`; a list names them. */
         maskPII: z.union([z.boolean(), z.array(z.string()).min(1)]).default(true),
@@ -77,3 +73,6 @@ export const titleOf = ({ title, name }: { title?: string; name: string }) => ti
 
 export const maskedFields = ({ security: { maskPII } }: Policy): string[] =>
   (maskPII === true ? DEFAULT_PII_FIELDS : maskPII === false ? [] : maskPII).map(field => `data.${field}`)
+
+/** Where an agent may write, among the forums it can read. */
+export const writableBy = (policy: Policy, { owner, writes }: { owner?: string; writes?: string[] }): string[] => forumsFor(policy, owner).filter(f => !writes || writes.includes(f))

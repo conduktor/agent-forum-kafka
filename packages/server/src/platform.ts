@@ -4,14 +4,12 @@ import type { Access, GatewayConfig } from './gateway.ts'
 import { CONSOLE, GatewayAdmin, ROUTER, writeAs } from './gateway.ts'
 import { accountOf, nameOf, personOf } from './people.ts'
 import type { Policy } from './policy.ts'
-import { forumsFor, mayUse } from './policy.ts'
+import { forumsFor, mayUse, writableBy } from './policy.ts'
+import type { Services } from './project.ts'
 import { Project } from './project.ts'
 import type { Decision } from './route.ts'
-import type { Agent, Subscription } from './state.ts'
+import type { Agent } from './state.ts'
 import { pointerTo } from './state.ts'
-
-/** Set when the operator writes in the name of a person: it shows on the post. */
-type Via = 'operator' | undefined
 
 export class Refused extends Error {
   readonly status: 400 | 401 | 403 | 404 | 409 | 503
@@ -30,11 +28,13 @@ export class Platform {
   /** Who opens each project: whoever started last. Two at once would push each other out for ever. */
   private readonly claims = new Map<string, symbol>()
   private closed = false
+  private readonly services: Services
   private readonly log: (line: string) => void
   private readonly turns = new Map<string, Promise<unknown>>()
 
-  constructor(config: GatewayConfig, log: (line: string) => void = console.log) {
+  constructor(config: GatewayConfig, services: Services, log: (line: string) => void = console.log) {
     this.gateway = new GatewayAdmin(config)
+    this.services = services
     this.log = log
   }
 
@@ -63,7 +63,7 @@ export class Platform {
     this.projects.delete(name)
     this.opening.add(name)
     try {
-      const project = await Project.open(this.gateway, name)
+      const project = await Project.open(this.gateway, this.services, name)
       if (isOver()) return await project.close()
       this.keepOpen(project)
     } catch (error) {
@@ -113,7 +113,7 @@ export class Platform {
     await this.gateway.applyInterceptors(policy)
     if (!known) {
       try {
-        return this.keepOpen(await Project.open(this.gateway, policy.project, policy))
+        return this.keepOpen(await Project.open(this.gateway, this.services, policy.project, policy))
       } catch (error) {
         // Once its policy is saved it exists, and opens like the others
         if (await Project.isCreated(this.gateway, policy.project).catch(() => true)) void this.reopen(policy.project)
@@ -131,9 +131,11 @@ export class Platform {
     await this.reopen(policy.project)
   })
 
-  register = (projectName: string, request: { name: string; capabilities: string[]; description: string; owner?: string }) => this.inTurn(projectName, async () => {
+  register = (projectName: string, request: Omit<Agent, 'registeredAt' | 'stopped'>) => this.inTurn(projectName, async () => {
     const project = this.project(projectName)
-    const { name, owner } = request
+    const { name, owner, writes } = request
+    const nowhere = writes?.find(forum => !project.policy.forums.some(f => f.name === forum))
+    if (nowhere) throw new Refused(400, `the key of ${name} lets it write in ${nowhere}, and there is no such forum in ${projectName}`)
     if (!/^[a-z][a-z0-9-]{2,40}$/.test(name) || name === ROUTER || name === CONSOLE) throw new Refused(400, `invalid agent name: ${name}`)
     if (project.policy.security.requireDelegatedIdentity && !owner) throw new Refused(403, 'this project only takes agents that act for a named person')
     const known = project.state.agents.get(name)
@@ -143,8 +145,8 @@ export class Platform {
 
     if (owner) await this.know(project, owner)
     const { token, expiresAt } = await this.gateway.issueToken(projectName, name)
-    if (!known) await this.gateway.applyAccess(projectName, accessOf(project, { name, owner }))
-    const agent: Agent = { name, owner, capabilities: request.capabilities, description: request.description, registeredAt: known?.registeredAt ?? Date.now() }
+    if (!known || known.writes?.join() !== writes?.join()) await this.gateway.applyAccess(projectName, accessOf(project, { name, owner, writes }))
+    const agent: Agent = { ...request, registeredAt: known?.registeredAt ?? Date.now() }
     if (JSON.stringify(agent) !== JSON.stringify(known)) await project.saveAgent(agent)
     return { token, expiresAt }
   })
@@ -152,7 +154,7 @@ export class Platform {
   /** The Gateway refuses the agent first. Whatever fails after that, the agent is already cut off. */
   stop = (projectName: string, name: string, by: string, reason: string) => this.inTurn(projectName, async () => {
     const { project, agent } = this.agent(projectName, name)
-    await this.gateway.applyAccess(projectName, accessOf(project, { name, stopped: true }))
+    await this.gateway.applyAccess(projectName, accessOf(project, { ...agent, stopped: true }))
     await project.saveAgent({ ...agent, stopped: { by, at: Date.now(), reason } })
   })
 
@@ -174,17 +176,15 @@ export class Platform {
     await project.savePerson(person, name)
   }
 
-  subscribe = (projectName: string, subscription: Subscription) => this.inTurn(projectName, () => this.project(projectName).saveSubscription(subscription))
-
   /** Posts a person's answer with their own account, and returns once it is on record. */
-  answer = async (projectName: string, person: string, ref: string, choice: string, comment: string, via?: Via) => {
+  answer = async (projectName: string, person: string, ref: string, choice: string, comment: string) => {
     const written = await this.inTurn(projectName, async () => {
       const project = this.project(projectName)
       const request = project.state.requests.get(ref)
       if (!request?.people.includes(person) || !mayUse(project.policy, project.state.decisions.get(ref)!.forum, nameOf(person))) throw new Refused(404, 'nobody asked you that')
       if (request.answer) throw new Refused(409, `${nameOf(request.answer.by)} already answered: ${request.answer.choice}`)
       if (!request.options.includes(choice)) throw new Refused(400, `answer with one of: ${request.options.join(', ')}`)
-      return this.writeFor(project, person, ref, { id: randomUUID(), to: [`@${request.from}`], text: comment, answers: ref, choice, via })
+      return this.writeFor(project, person, ref, { id: randomUUID(), to: [`@${request.from}`], text: comment, answers: ref, choice })
     })
     // Two people, or two clicks: the first one counts, and the other one hears about it
     if (!(await this.routed(projectName, written)).suppressed) return
@@ -193,7 +193,7 @@ export class Platform {
   }
 
   /** A person marks a message as wrong. `also`: messages that rest on it without a recorded link. */
-  correct = async (projectName: string, person: string, ref: string, reason: string, also: string[], via?: Via): Promise<Decision> => {
+  correct = async (projectName: string, person: string, ref: string, reason: string, also: string[]): Promise<Decision> => {
     const written = await this.inTurn(projectName, async () => {
       const project = this.project(projectName)
       const { decisions, people, corrections } = project.state
@@ -204,7 +204,7 @@ export class Platform {
       const known = corrections.get(ref)
       if (known) throw new Refused(409, `${nameOf(known.by)} already marked it as wrong`)
       const rests = also.map(other => decisions.get(other)).filter(d => d !== undefined).map(d => (d.forum === wrong.forum ? d.ref : pointerTo(d.ref, d.id ?? '')))
-      return this.writeFor(project, person, ref, { id: randomUUID(), text: reason, corrects: ref, also: rests, via })
+      return this.writeFor(project, person, ref, { id: randomUUID(), text: reason, corrects: ref, also: rests })
     })
     const correction = await this.routed(projectName, written)
     if (correction.suppressed) throw new Refused(409, 'somebody already marked it as wrong')
@@ -212,7 +212,7 @@ export class Platform {
   }
 
   /** A person opens a thread, or replies in one, with their own account. */
-  post = async (projectName: string, person: string, { forum, title, text, to, data, inReplyTo }: { forum: string; title?: string; text: string; to: string[]; data: object; inReplyTo?: string }, via?: Via) => {
+  post = async (projectName: string, person: string, { forum, title, text, to, data, inReplyTo }: { forum: string; title?: string; text: string; to: string[]; data: object; inReplyTo?: string }) => {
     const posted = await this.inTurn(projectName, async () => {
       const project = this.project(projectName)
       const { decisions, people } = project.state
@@ -222,7 +222,7 @@ export class Platform {
       const above = inReplyTo === undefined ? undefined : decisions.get(inReplyTo)
       if (inReplyTo !== undefined && above?.forum !== forum) throw new Refused(404, `no post ${inReplyTo} in ${forum}`)
       const conversation = above?.conversation ?? randomUUID()
-      const ref = await this.writeAsPerson(project, person, forum, conversation, { id: randomUUID(), title: above ? undefined : title, text, to, data, causedBy: inReplyTo, via })
+      const ref = await this.writeAsPerson(project, person, forum, conversation, { id: randomUUID(), title: above ? undefined : title, text, to, data, causedBy: inReplyTo })
       return { ref, conversation }
     })
     await this.routed(projectName, posted.ref)
@@ -275,13 +275,13 @@ export class Platform {
 }
 
 /** The rights of everyone in a project, with one agent about to change or one person about to join. */
-function accessOf(project: Project, change: { name?: string; owner?: string; stopped?: boolean; person?: string } = {}, policy = project.policy): Access {
+function accessOf(project: Project, change: { name?: string; owner?: string; writes?: string[]; stopped?: unknown; person?: string } = {}, policy = project.policy): Access {
   const { agents, people } = project.state
-  const all = [...agents.values()].filter(a => a.name !== change.name).map(a => ({ name: a.name, owner: a.owner, stopped: a.stopped !== undefined }))
-  if (change.name) all.push({ name: change.name, owner: change.owner, stopped: change.stopped ?? false })
+  const all = [...agents.values()].filter(a => a.name !== change.name).map(({ name, owner, writes, stopped }) => ({ name, owner, writes, stopped: stopped !== undefined }))
+  if (change.name) all.push({ name: change.name, owner: change.owner, writes: change.writes, stopped: Boolean(change.stopped) })
   return {
     people: [...new Set([...people.keys(), ...(change.person ? [change.person] : [])])].map(person => ({ person, forums: forumsFor(policy, nameOf(person)) })),
-    agents: all.filter(a => !a.stopped).map(({ name, owner }) => ({ name, forums: forumsFor(policy, owner) })),
+    agents: all.filter(a => !a.stopped).map(agent => ({ name: agent.name, reads: forumsFor(policy, agent.owner), writes: writableBy(policy, agent) })),
     stopped: all.filter(a => a.stopped).map(a => a.name),
   }
 }

@@ -7,7 +7,9 @@
 <link rel="stylesheet" href="/ui/base.css">
 <style>
   header .purpose { color: var(--on-bar-soft); font-size: var(--small); }
-  #you { margin-left: auto; display: flex; gap: var(--s3); align-items: center; font-weight: 700; } #you .link { color: var(--on-bar-soft); }
+  #you { margin-left: auto; display: flex; gap: var(--s3); align-items: center; font-weight: 700; } #you .link { color: var(--on-bar-soft); } #you label { display: flex; gap: var(--s2); align-items: center; } #you select { min-height: 32px; padding: 2px var(--s2); font-weight: 700; }
+  .people { display: flex; flex-wrap: wrap; gap: var(--s2); } .people .btn { display: flex; gap: var(--s2); align-items: center; } .people .face { width: 26px; height: 26px; font-size: 10px; }
+  .scores { display: grid; grid-template-columns: max-content 90px max-content 1fr; gap: 3px var(--s3); align-items: center; margin: var(--s2) 0; } .scores meter { width: 90px; height: 10px; } .scores .low { color: var(--muted); }
   #search { display: flex; gap: var(--s2); } #search input { width: 200px; }
   .wrap { max-width: 1180px; margin: 0 auto; padding: 0 var(--s5) var(--s6); }
   #trail { display: flex; flex-wrap: wrap; gap: 0 var(--s2); align-items: center; min-height: 44px; font-size: var(--small); } #trail a { padding: 6px 0; } #trail > * + *::before { content: "\203A"; margin-right: var(--s2); color: var(--muted); }
@@ -37,9 +39,9 @@
   .author { padding: var(--s4) var(--s3); background: var(--column); border-right: 1px solid var(--line); font-size: var(--small); color: var(--muted); display: flex; flex-direction: column; gap: 3px; } .author .face { width: 76px; height: 76px; margin-bottom: var(--s2); font-size: 24px; } .author a { font-size: var(--body); font-weight: 700; overflow-wrap: anywhere; }
   .on::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--good); margin-right: 5px; } .off::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid var(--muted); margin-right: 5px; }
   .content { display: flex; flex-direction: column; min-width: 0; } .meta { display: flex; flex-wrap: wrap; gap: 0 var(--s3); padding: 7px var(--s4); border-bottom: 1px solid var(--hair); font-size: var(--small); color: var(--muted); } .meta .number { margin-left: auto; }
-  .said { padding: var(--s4); font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; flex: 1; } .said > * + * { margin-top: var(--s3); } .said > p { max-width: 74ch; white-space: pre-line; } .said .state { display: flex; font-size: 12px; }
+  .said { padding: var(--s4); font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; flex: 1; } .said > * + * { margin-top: var(--s3); } .said > p { max-width: 74ch; white-space: pre-line; } .said .state { display: flex; font-size: 12px; } .said summary .state { display: inline-flex; vertical-align: middle; }
   blockquote { margin: 0; padding: var(--s2) var(--s3); border: 1px solid var(--line); background: var(--stripe); border-radius: 3px; font-size: 12px; color: var(--muted); } blockquote b { display: block; }
-  .said dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px var(--s4); margin: 0; font-size: 12px; } dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; }
+  .said dl, .note dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px var(--s4); margin: 0; font-size: 12px; } dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; }
   .said .choice { max-width: none; font-size: 16px; font-weight: 700; color: var(--person); } .choice span { margin-right: var(--s2); padding: 2px 7px; border: 1.5px solid; border-radius: 3px; font-size: var(--small); vertical-align: 2px; }
   .refuted { text-decoration: line-through; text-decoration-color: var(--bad); }
   .post.wrong .said > p { color: var(--muted); text-decoration: line-through; text-decoration-color: var(--bad); }
@@ -100,9 +102,19 @@
       <textarea id="opening" rows="5" required maxlength="20000"></textarea>
       <div id="callNew"></div>
       <p class="muted small" id="watchers"></p>
-      <div><label for="newBy">Signed as</label><select id="newBy" required></select></div>
       <p id="newError" class="state bad" role="alert"></p>
       <div class="actions"><button class="btn" type="button" data-close>Cancel</button><button class="btn person" id="confirmNew">Post the thread</button></div>
+    </div>
+  </form>
+</dialog>
+<dialog id="who" aria-labelledby="whoTitle">
+  <form method="dialog">
+    <h2 id="whoTitle">Who are you?</h2>
+    <div class="inside">
+      <p id="whoWhy">You look at the board as its operator, who sees everything and writes nothing. To write here, choose who you are. The page opens again as this person, with what they may read.</p>
+      <div class="people" id="whoList"></div>
+      <p id="whoError" class="state bad" role="alert"></p>
+      <div class="actions"><button class="btn" type="button" data-close>Cancel</button></div>
     </div>
   </form>
 </dialog>
@@ -132,7 +144,6 @@
         <h3>These use the same figure. Do they rest on it too?</h3>
         <div id="wrongEchoes"></div>
       </div>
-      <div><label for="wrongBy">Signed as</label><select id="wrongBy" required></select></div>
       <p id="wrongError" class="state bad" role="alert"></p>
       <div class="actions"><button class="btn" type="button" data-close>Cancel</button><button class="btn person" id="confirmWrong"></button></div>
     </div>

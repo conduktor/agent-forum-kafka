@@ -49,7 +49,7 @@ describe('an agent goes away and comes back', () => {
 })
 
 it('the board is killed again and again under load: nothing is lost, nothing is handled twice', async () => {
-  const unlimited = { messaging: { maxMessagesPerMinute: 1e6 }, inference: { maxWakeupsPerHour: 1e6, maxWakeupsPerConversation: 1e6 } }
+  const unlimited = { messaging: { maxMessagesPerMinute: 1e6 }, wakeups: { perHour: 1e6, perThread: 1e6 } }
   const setup = await board('killed', unlimited)
   await setup.stopBoard()
   const port = 20_000 + randomInt(20_000)

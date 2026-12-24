@@ -3,7 +3,7 @@ import { board, recording, until } from './harness.ts'
 
 let b: Awaited<ReturnType<typeof board>>
 beforeAll(async () => {
-  b = await board('control', { messaging: { maxMessagesPerMinute: 30, maxDelegationDepth: 4 }, inference: { maxWakeupsPerHour: 12, maxWakeupsPerConversation: 5, dailyBudgetUSD: 1 } })
+  b = await board('control', { messaging: { maxMessagesPerMinute: 30, maxDelegationDepth: 4 }, wakeups: { perHour: 12, perThread: 5 } })
 })
 afterAll(async () => { await b.closeAgents(); await b.close() })
 
@@ -28,18 +28,6 @@ it('a message storm is recorded, and only the allowed part of it reaches anyone'
   expect(sent.filter(m => m.suppressed === 'rate-limit')).toHaveLength(15)
   const modes = sent.flatMap(m => m.deliveries.map(d => d.held ?? d.mode))
   expect(modes.filter(m => m === 'wake')).toHaveLength(12)
-  expect(modes.filter(m => m === 'wake-budget')).toHaveLength(18)
+  expect(modes.filter(m => m === 'hourly-cap')).toHaveLength(18)
   await until('the 12 wake-ups', () => wakes.length === 12)
-})
-
-it('once the project has spent its day, messages wait instead of starting models', async () => {
-  const [boss, spender, next] = await Promise.all([b.agent('boss'), b.agent('spender'), b.agent('next')])
-  spender.start(wake => wake.spent(1.5))
-  const wakes = recording(next)
-  await boss.send({ to: '@spender', message: 'go' })
-  await until('the expense', async () => (await b.snapshot()).spentTodayUSD > 1)
-  const { ref } = await boss.send({ to: '@next', message: 'you too' })
-  const held = await until('the decision', async () => (await b.snapshot()).messages.find(m => m.ref === ref))
-  expect(held.deliveries).toMatchObject([{ agent: 'next', outcome: 'held', held: 'daily-budget' }])
-  expect(wakes).toEqual([])
 })

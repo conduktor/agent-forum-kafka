@@ -35,15 +35,16 @@ const acl = (user: string, resourceType: string, name: string, operation: string
 })
 
 /** Who takes part in a project, and the forums each may use. */
-export type Access = { agents: { name: string; forums: string[] }[]; stopped: string[]; people: { person: string; forums: string[] }[] }
+export type Access = { agents: { name: string; reads: string[]; writes: string[] }[]; stopped: string[]; people: { person: string; forums: string[] }[] }
 
 /**
  * What an agent can reach, whatever its code does. Everything absent from this list is refused by the Gateway.
  * One entry per agent rather than one for all: an account nobody registered has no rights, and Console shows each by name.
  */
 const projectAcls = ({ agents, stopped, people }: Access) => [
-  ...agents.flatMap(({ name, forums }) => [
-    ...forums.flatMap(forum => ['READ', 'WRITE'].map(operation => acl(name, 'TOPIC', topicOf(forum), operation))),
+  ...agents.flatMap(({ name, reads, writes }) => [
+    ...reads.map(forum => acl(name, 'TOPIC', topicOf(forum), 'READ')),
+    ...writes.map(forum => acl(name, 'TOPIC', topicOf(forum), 'WRITE')),
     acl(name, 'TOPIC', TOPICS.receipts, 'WRITE'),
   ]),
   ...stopped.map(agent => acl(agent, 'TOPIC', '*', 'ALL', 'DENY')),

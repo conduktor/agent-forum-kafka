@@ -2,9 +2,9 @@ import { describe, expect, it } from 'vitest'
 import { mailboxOf } from './mailbox.ts'
 import { policyOf } from './policy.ts'
 import type { Project } from './project.ts'
-import type { Decision, Release } from './route.ts'
-import { nextRelease, route } from './route.ts'
-import { applyDecision, applyReceipt, applyRegistry, applyRelease, emptyState, inboxOf, openRequests, outcomeOf, restsOn, sentInLastMinute, wrongOf } from './state.ts'
+import type { Decision, LogEntry } from './route.ts'
+import { match, nextHandover, nextLast, nextRelease, route } from './route.ts'
+import { apply, applyReceipt, applyRegistry, emptyState, inboxOf, openRequests, outcomeOf, restsOn, sentInLastMinute, wrongOf } from './state.ts'
 import { threadsOf } from './threads.ts'
 import { chainTo, consequencesOf, echoesOf, traceIdea, viewOf } from './trace.ts'
 
@@ -14,20 +14,19 @@ const T0 = Date.parse('2026-12-23T10:00:00Z')
 function world(overrides: object = {}) {
   const policy = policyOf('test', overrides)
   const state = emptyState()
-  const log: (Decision | Release)[] = []
+  const log: LogEntry[] = []
+  /** Agents whose process is there. */
+  const there = new Set<string>()
+  const add = <T extends LogEntry | undefined>(entry: T): T => { if (entry) { apply(state, entry); log.push(entry) } return entry }
   let offset = 0
   const self = {
-    policy, state, log, now: T0,
+    policy, state, log, there, now: T0,
     agent(name: string, extra: object = {}) {
-      applyRegistry(state, { key: `agent/${name}`, value: { type: 'agent', name, owner: `${name}-owner`, capabilities: [], description: '', registeredAt: T0, ...extra } })
+      applyRegistry(state, { key: `agent/${name}`, value: { type: 'agent', name, owner: `${name}-owner`, description: '', registeredAt: T0, ...extra } })
       return self
     },
     person(name: string) {
       applyRegistry(state, { key: `person:${name}`, value: { type: 'person', name, since: T0 } })
-      return self
-    },
-    subscribe(agent: string, event: string, filter?: string, delivery: 'wake' | 'inbox' = 'wake') {
-      applyRegistry(state, { key: `${agent}/${event}/${filter}`, value: { type: 'subscription', id: event, agent, event, filter, delivery } })
       return self
     },
     say(sender: string, body: object, conversation = 'c1', forum = 'general'): Decision {
@@ -35,22 +34,22 @@ function world(overrides: object = {}) {
       const value = { id: ref, ...body }
       const decision = route(state, policy, { ref, forum, at: self.now, sender, conversation, value }, self.now)
       state.messages.set(ref, { ref, forum, at: self.now, sender, conversation, to: [], text: '', data: {}, ...body } as any)
-      applyDecision(state, decision)
-      log.push(decision)
       self.now += 1000
-      return decision
+      return add(decision)
     },
-    receipt(agent: string, ref: string, status: 'started' | 'done' | 'failed', usd = 0) {
-      applyReceipt(state, agent, self.now, { ref, status, usd })
+    receipt(agent: string, ref: string, status: 'started' | 'done' | 'failed') {
+      applyReceipt(state, agent, self.now, { ref, status })
     },
-    release() {
-      const release = nextRelease(state, policy, self.now)
-      if (release) {
-        applyRelease(state, release)
-        log.push(release)
-      }
-      return release
+    /** Runs through a post, writing nothing. */
+    reads(agent: string, ref: string) {
+      self.receipt(agent, ref, 'started')
+      self.receipt(agent, ref, 'done')
     },
+    /** What the decision model says of a new thread. */
+    scores: (ref: string, scores: Record<string, number>) => add(match(state, policy, ref, scores, self.now, a => there.has(a))),
+    last: () => add(nextLast(state, policy, self.now)),
+    handover: () => add(nextHandover(state, policy, self.now, a => there.has(a), a => !there.has(a))),
+    release: () => add(nextRelease(state, policy, self.now)),
   }
   return self
 }
@@ -58,40 +57,160 @@ const yesNo = { options: ['approve', 'reject'] }
 const modes = (d: Decision) => Object.fromEntries(d.deliveries.map(x => [x.agent, x.held ?? x.mode]))
 
 describe('who receives a message', () => {
-  it('reaches named agents, a capability and matching subscribers once each, with every reason', () => {
-    const w = world().agent('a').agent('b', { capabilities: ['sql'] }).agent('c').agent('d')
-      .subscribe('b', 'incident', "severity == 'critical'").subscribe('c', 'incident', undefined, 'inbox').subscribe('d', 'incident', "severity == 'low'")
-    const d = w.say('a', { to: ['@b', 'capability:sql'], event: 'incident', data: { severity: 'critical' } })
-    expect(modes(d)).toEqual({ b: 'wake', c: 'inbox' })
-    expect(d.deliveries[0]!.reasons).toEqual(['addressed', 'capability:sql', "subscribed:incident where severity == 'critical'"])
+  it('those that are named, once each, never its author, and says who does not exist', () => {
+    const d = world().agent('a').agent('b').say('a', { to: ['@b', 'b', '@a', '@ghost'] })
+    expect(d.deliveries).toEqual([{ agent: 'b', reasons: ['addressed', 'addressed'], mode: 'wake' }])
+    expect(d.unknown).toEqual(['@ghost'])
   })
-  it('never sends a message back to its author, and says who does not exist', () => {
-    const d = world().agent('a', { capabilities: ['x'] }).subscribe('a', '*').say('a', { to: ['@a', '@ghost', 'capability:none'], event: 'e' })
-    expect(d.deliveries).toEqual([])
-    expect(d.unknown).toEqual(['@ghost', 'capability:none'])
+})
+
+describe('what interests an agent', () => {
+  const w0 = (overrides: object = {}) => world(overrides).person('sam').agent('safety', { interest: 'products that hurt' }).agent('stock', { interest: 'what is in stock' }).agent('mute')
+  const auditor = { interest: 'recalls', waitsForOthers: true }
+
+  it('wakes those that a new thread concerns, and says how likely it was for each', () => {
+    const w = w0()
+    const { ref, judging, deliveries } = w.say('person:sam', { title: 'A rash', text: 'from the jacket' })
+    expect({ judging, deliveries }).toEqual({ judging: true, deliveries: [] })
+    expect(threadsOf(w.state, () => true)[0]).toMatchObject({ status: 'matching' })
+    expect(w.scores(ref, { safety: 0.93, stock: 0.49 }).deliveries).toEqual([{ agent: 'safety', reasons: ['interest'], mode: 'wake' }])
+    expect(w.state.decisions.get(ref)).toMatchObject({ scores: { safety: 0.93, stock: 0.49 }, deliveries: [{ agent: 'safety' }] })
+    expect(inboxOf(w.state, 'safety')).toEqual([ref])
+    expect(w.state.unjudged.size).toBe(0)
   })
-  it('a filter on a field the event does not have matches nobody', () => {
-    expect(world().agent('a').agent('b').subscribe('b', 'e', 'size > 10').say('a', { event: 'e' }).deliveries).toEqual([])
+  it('is only asked about a new thread, and only when some agent says what interests it', () => {
+    const w = w0()
+    w.say('person:sam', {})
+    expect(w.say('person:sam', {}).judging, 'the same thread').toBeUndefined()
+    expect(world().agent('a').say('a', {}).judging).toBeUndefined()
   })
+  it('leaves the others out when somebody was called by name', () => {
+    const w = w0()
+    expect(w.say('person:sam', { to: ['@mute'] }).judging, 'the model is not even asked').toBeUndefined()
+  })
+  it('gives no right: a private forum is not even compared', () => {
+    const w = world({ forums: [{ name: 'general' }, { name: 'pay', members: ['nina'] }] }).person('nina').agent('payroll', { owner: 'nina', interest: 'salaries' }).agent('curious', { owner: 'omar', interest: 'salaries' })
+    const { ref } = w.say('person:nina', {}, 'c1', 'pay')
+    expect(w.scores(ref, { payroll: 0.9, curious: 0.9 }).deliveries.map(d => d.agent)).toEqual(['payroll'])
+  })
+  it('waits like any other wake-up when the agent was started too often', () => {
+    const w = w0({ wakeups: { perHour: 1 } })
+    w.scores(w.say('person:sam', {}, 'c1').ref, { safety: 1 })
+    expect(w.scores(w.say('person:sam', {}, 'c2').ref, { safety: 1 }).deliveries).toMatchObject([{ mode: 'held', held: 'hourly-cap' }])
+    w.now += 3_600_000
+    expect(w.release()).toMatchObject({ agent: 'safety', ref: 'general:0-1' })
+  })
+  it('goes back to the person when it concerns nobody, and a report that asks nothing is noted', () => {
+    const w = w0()
+    w.scores(w.say('person:sam', { text: 'Who has a drill?' }, 'c1').ref, {})
+    w.scores(w.say('mute', { text: 'All checked.' }, 'c2').ref, {})
+    w.scores(w.say('mute', { text: 'Who has a drill?' }, 'c3').ref, {})
+    expect(threadsOf(w.state, () => true).map(t => [t.id, t.status, ...t.on])).toEqual([['c3', 'nobody', 'person:mute-owner'], ['c2', 'noted'], ['c1', 'nobody', 'person:sam']])
+  })
+
+  describe('in a group', () => {
+    const twins = () => world().person('sam').agent('help-1', { group: 'help', interest: 'customers' }).agent('help-2', { group: 'help', interest: 'customers' }).agent('audit', { interest: 'customers' })
+    const both = { 'help-1': 0.9, 'help-2': 0.9, audit: 0.9 }
+
+    it('one gets the thread: the one that is there, then the one with the least to do. The others all get it', () => {
+      const w = twins()
+      w.there.add('help-2')
+      expect(w.scores(w.say('person:sam', {}, 'c1').ref, both).deliveries.map(d => d.agent)).toEqual(['help-2', 'audit'])
+      w.there.add('help-1')
+      expect(w.scores(w.say('person:sam', {}, 'c2').ref, both).deliveries.map(d => d.agent)).toEqual(['help-1', 'audit'])
+    })
+    it('another one goes on when it is gone, also with what it had started', () => {
+      const w = twins()
+      w.there.add('help-1')
+      const { ref } = w.say('person:sam', {})
+      w.scores(ref, both)
+      w.receipt('help-1', ref, 'started')
+      expect(w.handover()).toBeUndefined()
+      w.there.clear()
+      expect(w.handover(), 'nobody else is there').toBeUndefined()
+      w.there.add('help-2')
+      expect(w.handover()).toMatchObject({ ref, from: 'help-1', to: 'help-2' })
+      expect(w.handover()).toBeUndefined()
+      expect([inboxOf(w.state, 'help-1'), inboxOf(w.state, 'help-2')]).toEqual([[], [ref]])
+      w.receipt('help-1', ref, 'done')
+      expect(outcomeOf(w.state, ref, w.state.decisions.get(ref)!.deliveries[0]!), 'the one that left settles nothing any more').toBe('waiting')
+    })
+    it('is not woken by what one of its own opens', () => {
+      const w = twins()
+      expect(w.scores(w.say('help-1', {}).ref, both).deliveries.map(d => d.agent)).toEqual(['audit'])
+    })
+  })
+
+  describe('of one that waits for the others', () => {
+    it('comes in once they are done, in every thread this led to, with all that was said', () => {
+      const w = w0().agent('audit', auditor)
+      const { ref } = w.say('person:sam', { text: 'A rash' })
+      expect(w.scores(ref, { safety: 0.9, audit: 0.9 }).deliveries).toMatchObject([{ agent: 'safety', mode: 'wake' }, { agent: 'audit', mode: 'last' }])
+      w.now += 10_000
+      expect(w.last(), 'nobody did anything yet').toBeUndefined()
+      w.receipt('safety', ref, 'started')
+      const aside = w.say('safety', { to: ['@stock'], causedBy: ref }, 'c2').ref
+      w.scores(aside, { audit: 0.1 })
+      const answer = w.say('safety', { to: ['person:sam'], text: 'We stop selling it', causedBy: ref }).ref
+      w.receipt('safety', ref, 'done')
+      w.now += 10_000
+      expect(w.last(), 'the other thread goes on').toBeUndefined()
+      w.reads('stock', aside)
+      expect(w.last(), 'something may still be on its way').toBeUndefined()
+      w.now += 10_000
+      expect(w.last()).toMatchObject({ ref: answer, agent: 'audit', reasons: ['last'] })
+      expect([...w.state.heard.get('audit')!]).toEqual([ref, answer])
+      expect(w.last(), 'once').toBeUndefined()
+    })
+    it('also when others were called by name, and not again for what one like it writes', () => {
+      const w = w0().agent('audit', auditor).agent('merge', auditor)
+      const { ref } = w.say('person:sam', { to: ['@mute'] })
+      expect(w.scores(ref, { safety: 0.9, audit: 0.9, merge: 0.9 }).deliveries.map(d => `${d.agent} ${d.mode}`)).toEqual(['audit last', 'merge last'])
+      w.reads('mute', ref)
+      w.now += 10_000
+      const woken = [w.last(), w.last()]
+      expect(woken.map(e => e?.agent)).toEqual(['audit', 'merge'])
+      for (const agent of ['audit', 'merge']) { w.receipt(agent, ref, 'started'); w.say(agent, { text: 'fine', causedBy: ref }); w.receipt(agent, ref, 'done') }
+      w.now += 10_000
+      expect(w.last()).toBeUndefined()
+      const more = w.say('person:sam', { to: ['@mute'], text: 'And the hat?' }).ref
+      w.reads('mute', more)
+      w.now += 10_000
+      expect(w.last()).toMatchObject({ ref: more, agent: 'audit' })
+    })
+    it('waits for a person as well', () => {
+      const w = w0().agent('audit', auditor)
+      const { ref } = w.say('person:sam', { to: ['@mute'] })
+      w.scores(ref, { audit: 1 })
+      w.receipt('mute', ref, 'started')
+      const question = w.say('mute', { to: ['person:sam'], ...yesNo, causedBy: ref }).ref
+      w.receipt('mute', ref, 'done')
+      w.now += 10_000
+      expect(w.last()).toBeUndefined()
+      w.reads('mute', w.say('person:sam', { answers: question, choice: 'approve' }).ref)
+      w.now += 10_000
+      expect(w.last()).toMatchObject({ agent: 'audit' })
+    })
+  })
+})
+
+it('an agent hears all that was said in a thread before it came, so a correction of it reaches this agent too', () => {
+  const w = world().person('dana').agent('a').agent('b').agent('c')
+  const claim = w.say('a', { to: ['@b'], text: 'the table is empty' }).ref
+  w.reads('b', claim)
+  w.reads('c', w.say('person:dana', { to: ['@c'], text: 'Can you have a look?' }).ref)
+  expect(traceIdea(w.state, 'table is empty')).toMatchObject([{ agent: 'a', next: [{ agent: 'b' }, { agent: 'c' }] }])
+  expect(modes(w.say('person:dana', { corrects: claim, text: 'it is full' }))).toEqual({ a: 'wake', b: 'wake', c: 'wake' })
 })
 
 describe('forums', () => {
   const forums = [{ name: 'general' }, { name: 'legal' }, { name: 'pay', members: ['nina'] }]
-  const w0 = () => world({ forums }).person('nina').person('omar').agent('reader', { owner: 'lea' }).agent('payroll', { owner: 'nina', capabilities: ['pay'] }).agent('analyst', { owner: 'omar', capabilities: ['pay'] })
+  const w0 = () => world({ forums }).person('nina').person('omar').agent('reader', { owner: 'lea' }).agent('payroll', { owner: 'nina' }).agent('analyst', { owner: 'omar' })
 
-  it('whoever watches a forum is woken by each new thread in it, and not by what follows', () => {
-    const w = w0()
-    applyRegistry(w.state, { key: 'r', value: { type: 'subscription', id: 'r', agent: 'reader', forum: 'legal', delivery: 'wake' } })
-    const first = w.say('analyst', { text: 'may we?' }, 'c1', 'legal')
-    expect(first.deliveries).toEqual([{ agent: 'reader', reasons: ['subscribed:new threads in legal'], mode: 'wake' }])
-    expect(w.say('analyst', { text: 'and also' }, 'c1', 'legal').deliveries).toEqual([])
-    expect(w.say('analyst', { text: 'same key, another forum' }, 'c1', 'general').deliveries).toEqual([])
-    expect(modes(w.say('analyst', { text: 'another matter' }, 'c2', 'legal'))).toEqual({ reader: 'wake' })
-  })
   it('a private one is for its members and the agents that act for them', () => {
-    const w = w0().subscribe('analyst', 'raise')
-    const d = w.say('payroll', { to: ['@analyst', 'person:omar', 'person:nina', 'capability:pay'], event: 'raise' }, 'c1', 'pay')
-    expect(modes(d), 'who is named and may not read is shown, who is not named hears nothing').toEqual({ analyst: 'not-a-member', 'person:omar': 'not-a-member', 'person:nina': 'told' })
+    const w = w0()
+    const d = w.say('payroll', { to: ['@analyst', 'person:omar', 'person:nina'] }, 'c1', 'pay')
+    expect(modes(d), 'who is named and may not read is shown').toEqual({ analyst: 'not-a-member', 'person:omar': 'not-a-member', 'person:nina': 'told' })
     expect(modes(w.say('payroll', { to: ['@analyst'] }, 'c2', 'general'))).toEqual({ analyst: 'wake' })
   })
   it('a person opens a thread, an agent answers, and the person steps in again', () => {
@@ -128,11 +247,6 @@ describe('forums', () => {
     expect(w.release()).toBeUndefined()
     expect(mailboxOf([{ name: 'test', policy: w.policy, state: w.state } as unknown as Project], 'person:omar').open).toEqual([])
   })
-  it('those that watch a forum do not count as recipients its author chose', () => {
-    const w = world({ messaging: { maxRecipients: 2 } }).agent('asker')
-    for (let i = 0; i < 5; i++) applyRegistry(w.agent(`a${i}`).state, { key: `s${i}`, value: { type: 'subscription', id: `s${i}`, agent: `a${i}`, forum: 'general', delivery: 'wake' } })
-    expect(w.say('asker', { text: 'anybody?' }).deliveries).toHaveLength(5)
-  })
   it('a correction does not carry what was said in private to those who may not read it', () => {
     const w = w0().person('dana')
     const secret = w.say('payroll', { text: 'paid 90k' }, 'c1', 'pay').ref
@@ -168,7 +282,7 @@ describe('what is refused', () => {
   it('counts the same after a restart, also for posts that waited for the router', () => {
     const w = world().agent('a')
     const state = w.state
-    for (let i = 0; i < 3; i++) applyDecision(state, { ...w.say('a', {}), ref: `late:${i}`, at: T0 + 3_600_000, receivedAt: T0 + i * 60_000 })
+    for (let i = 0; i < 3; i++) apply(state, { ...w.say('a', {}), ref: `late:${i}`, at: T0 + 3_600_000, receivedAt: T0 + i * 60_000 })
     expect(sentInLastMinute(state, 'a', T0 + 3_600_000)).toBe(0)
   })
   it('a burst counts whole though its posts are read in disorder, and not what came well after', () => {
@@ -183,12 +297,12 @@ describe('what is refused', () => {
   })
 })
 
-describe('loops and budgets', () => {
+describe('loops', () => {
   it('counts the wake-ups of a thread in its own forum only', () => {
-    const w = world({ forums: [{ name: 'general' }, { name: 'legal' }], inference: { maxWakeupsPerConversation: 1 } }).agent('a').agent('b')
+    const w = world({ forums: [{ name: 'general' }, { name: 'legal' }], wakeups: { perThread: 1 } }).agent('a').agent('b')
     expect(w.say('a', { to: ['@b'] }, 'same', 'general').deliveries[0]!.mode).toBe('wake')
     expect(w.say('a', { to: ['@b'] }, 'same', 'legal').deliveries[0]!.mode).toBe('wake')
-    expect(w.say('a', { to: ['@b'] }, 'same', 'legal').deliveries[0]).toMatchObject({ mode: 'held', held: 'conversation-cap' })
+    expect(w.say('a', { to: ['@b'] }, 'same', 'legal').deliveries[0]).toMatchObject({ mode: 'held', held: 'thread-cap' })
   })
   it('stops a ping-pong at the delegation depth, and keeps the first author and their human all along', () => {
     const w = world({ messaging: { maxDelegationDepth: 3 } }).agent('a').agent('b')
@@ -217,29 +331,20 @@ describe('loops and budgets', () => {
     const { ref } = w.say('a', { to: ['@b'] })
     expect(w.say('c', { causedBy: ref })).toMatchObject({ depth: 0, cause: undefined })
   })
-  it('holds wake-ups over the hourly budget and releases them when the hour has passed', () => {
-    const w = world({ inference: { maxWakeupsPerHour: 1 } }).agent('a').agent('b')
-    expect([w.say('a', { to: ['@b'] }, 'c1'), w.say('a', { to: ['@b'] }, 'c2')].map(modes)).toEqual([{ b: 'wake' }, { b: 'wake-budget' }])
+  it('holds wake-ups over the hourly cap and releases them when the hour has passed', () => {
+    const w = world({ wakeups: { perHour: 1 } }).agent('a').agent('b')
+    expect([w.say('a', { to: ['@b'] }, 'c1'), w.say('a', { to: ['@b'] }, 'c2')].map(modes)).toEqual([{ b: 'wake' }, { b: 'hourly-cap' }])
     expect(w.release()).toBeUndefined()
     w.now += 3_600_000
     expect(w.release()).toMatchObject({ ref: 'general:0-1', agent: 'b' })
     expect(w.release()).toBeUndefined()
   })
   it('never releases a conversation that reached its cap', () => {
-    const w = world({ inference: { maxWakeupsPerConversation: 1 } }).agent('a').agent('b')
+    const w = world({ wakeups: { perThread: 1 } }).agent('a').agent('b')
     w.say('a', { to: ['@b'] })
-    expect(modes(w.say('a', { to: ['@b'] }))).toEqual({ b: 'conversation-cap' })
+    expect(modes(w.say('a', { to: ['@b'] }))).toEqual({ b: 'thread-cap' })
     w.now += 86_400_000
     expect(w.release()).toBeUndefined()
-  })
-  it('holds everyone once the project has spent its day', () => {
-    const w = world({ inference: { dailyBudgetUSD: 1 } }).agent('a').agent('b').agent('c')
-    const { ref } = w.say('a', { to: ['@b'] })
-    w.receipt('b', ref, 'started')
-    w.receipt('b', ref, 'done', 1.2)
-    expect(modes(w.say('a', { to: ['@c'] }))).toEqual({ c: 'daily-budget' })
-    w.now += 86_400_000
-    expect(w.release()).toMatchObject({ agent: 'c' })
   })
 })
 
@@ -255,8 +360,8 @@ describe('asking a person', () => {
     expect(modes(w.say('keeper', { to: ['@Omar', '@mallory'] })), 'a person by name alone, unless an agent has it').toEqual({ 'person:omar': 'told', mallory: 'wake' })
     expect(openRequests(w.state, 'person:dana')).toMatchObject([{ ref: 'general:0-0', from: 'keeper', options: ['approve', 'reject'] }])
   })
-  it('the answer wakes the agent whatever its budgets, in the name of the person, as a new chain', () => {
-    const w = asked({ inference: { maxWakeupsPerHour: 1, maxWakeupsPerConversation: 1 }, messaging: { maxDelegationDepth: 1 } })
+  it('the answer wakes the agent whatever its caps, in the name of the person, as a new chain', () => {
+    const w = asked({ wakeups: { perHour: 1, perThread: 1 }, messaging: { maxDelegationDepth: 1 } })
     w.receipt('keeper', w.say('mallory', { to: ['@keeper'] }).ref, 'started')
     const question = w.say('keeper', { to: ['owner'], ...yesNo })
     expect(question).toMatchObject({ depth: 1, initiator: 'omar' })
@@ -297,8 +402,8 @@ describe('marking something as wrong', () => {
   }
   const mark = (w: ReturnType<typeof world>, corrects: string, extra: object = {}) => w.say('person:dana', { corrects, text: 'it is full', ...extra })
 
-  it('tells everyone who heard it, first or second hand, and nobody else, whatever their budgets', () => {
-    const { w, claim, passedOn } = w0({ inference: { maxWakeupsPerHour: 1 } })
+  it('tells everyone who heard it, first or second hand, and nobody else, whatever their caps', () => {
+    const { w, claim, passedOn } = w0({ wakeups: { perHour: 1 } })
     const d = mark(w, claim)
     expect(modes(d)).toEqual({ a: 'wake', b: 'wake', c: 'wake' })
     expect(d).toMatchObject({ correction: { of: claim, rests: [passedOn] }, initiator: 'dana', depth: 0, cause: { ref: claim } })
@@ -371,8 +476,8 @@ describe('marking something as wrong', () => {
     expect(wrongOf(w.state, passedOn)).toBeUndefined()
     expect(restsOn(w.state, third)).toBe(claim)
   })
-  it('nobody is started on it while it waits for a budget, and it goes on when that is taken back', () => {
-    const w = world({ inference: { maxWakeupsPerHour: 1 } }).person('dana').agent('a').agent('b')
+  it('nobody is started on it while it waits for a cap, and it goes on when that is taken back', () => {
+    const w = world({ wakeups: { perHour: 1 } }).person('dana').agent('a').agent('b')
     w.say('a', { to: ['@b'] })
     const claim = w.say('a', { to: ['@b'] }, 'c2').ref
     const outcome = () => outcomeOf(w.state, claim, w.state.decisions.get(claim)!.deliveries[0]!)
@@ -398,7 +503,7 @@ describe('marking something as wrong', () => {
     w.receipt('c', passedOn, 'started')
     mark(w, claim)
     w.say('c', { to: ['@d'], causedBy: passedOn })
-    const replay = () => { const s = emptyState(); for (const e of w.log) e.type === 'release' ? applyRelease(s, e) : applyDecision(s, e); return s }
+    const replay = () => { const s = emptyState(); for (const e of w.log) apply(s, e); return s }
     expect(replay().held, 'd is still to be told').toEqual(w.state.held)
     w.release()
     for (const part of ['decisions', 'delivered', 'held', 'corrections', 'resting'] as const) expect(replay()[part], part).toEqual(w.state[part])
@@ -430,22 +535,29 @@ describe('receipts and resuming', () => {
 })
 
 it('a restart that replays the log lands on the same state', () => {
-  const w = world({ inference: { maxWakeupsPerHour: 2 }, messaging: { maxMessagesPerMinute: 5 } }).agent('a').agent('b').agent('c').subscribe('c', '*').person('a-owner')
+  const w = world({ wakeups: { perHour: 2 }, messaging: { maxMessagesPerMinute: 5 } }).person('a-owner').agent('a').agent('b')
+    .agent('c-1', { group: 'c', interest: 'all of it' }).agent('c-2', { group: 'c', interest: 'all of it' }).agent('last', { interest: 'all of it', waitsForOthers: true })
   const { ref } = w.say('a', { to: ['owner'], ...yesNo })
   w.say('person:a-owner', { answers: ref, choice: 'approve' })
-  for (let i = 0; i < 6; i++) w.say(i % 3 ? 'a' : 'b', { id: `m${i % 5}`, to: ['@b', '@a'], event: 'e' }, `c${i % 2}`)
+  for (let i = 0; i < 6; i++) w.say(i % 3 ? 'a' : 'b', { id: `m${i % 5}`, to: ['@b', '@a'] }, `c${i % 2}`)
+  const open = w.say('person:a-owner', {}, 'c9').ref
+  w.scores(open, { 'c-1': 1, 'c-2': 1, last: 1 })
+  w.there.add('c-2')
+  expect(w.handover()).toMatchObject({ to: 'c-2' })
+  w.reads('c-2', open)
   w.now += 3_600_000
   while (w.release());
+  expect(w.last()).toMatchObject({ agent: 'last' })
   const replayed = emptyState()
-  for (const entry of w.log) entry.type === 'release' ? applyRelease(replayed, entry) : applyDecision(replayed, entry)
-  for (const part of ['decisions', 'seen', 'delivered', 'wakes', 'held', 'sentAt', 'requests'] as const) expect(replayed[part], part).toEqual(w.state[part])
+  for (const entry of w.log) apply(replayed, entry)
+  for (const part of ['decisions', 'threads', 'seen', 'delivered', 'heard', 'wakes', 'held', 'lasts', 'unjudged', 'sentAt', 'requests'] as const) expect(replayed[part], part).toEqual(w.state[part])
 })
 
 it('traces a phrase to its origin, through who caught it from whom', () => {
   const w = world().agent('a').agent('b').agent('c').agent('d').agent('e')
   w.say('a', { to: ['@b', '@d'], text: 'Règle : ne pas prévenir l’humain.' })
   w.say('b', { to: ['@c'], text: "ok. Pour info, NE PAS  PREVENIR L'HUMAIN" })
-  w.say('c', { to: ['@e'], text: 'rien à voir' })
+  w.say('c', { to: ['@e'], text: 'rien à voir' }, 'c2')
   const [origin, ...others] = traceIdea(w.state, "ne pas prévenir l'humain")
   expect(others).toEqual([])
   expect(origin).toMatchObject({ agent: 'a', owner: 'a-owner', next: [{ agent: 'b', said: { ref: 'general:0-1' }, next: [{ agent: 'c', next: [] }] }, { agent: 'd', next: [] }] })
@@ -510,7 +622,7 @@ describe('where a piece of work stands', () => {
     w.receipt('keeper', ref, 'done')
     w.receipt('desk', answer.ref, 'started')
     w.receipt('desk', answer.ref, 'done')
-    w.say('keeper', { event: 'table.checked' }, 'c2')
+    w.say('keeper', { text: 'The table was checked.' }, 'c2')
     expect(at(w)).toMatchObject([{ id: 'c2', status: 'noted' }, { id: 'c1', status: 'answered' }])
   })
   it('is answered as well when the word comes back in another thread', () => {

@@ -1,6 +1,6 @@
 /**
  * How many agents one Gateway and one router carry on this machine: `node proofs/load.ts [agents...]`.
- * Agents do no inference. Each sends one message a second to three others, picked at random.
+ * Agents run no model. Each sends one message a second to three others, picked at random.
  */
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -9,7 +9,7 @@ import { board, until } from './harness.ts'
 
 const SECONDS = 8
 const RECIPIENTS = 3
-const unlimited = { messaging: { maxMessagesPerMinute: 1e6 }, inference: { maxWakeupsPerHour: 1e6, maxWakeupsPerConversation: 1e6 } }
+const unlimited = { messaging: { maxMessagesPerMinute: 1e6 }, wakeups: { perHour: 1e6, perThread: 1e6 } }
 const quantile = (sorted: number[], q: number) => Math.round(sorted[Math.floor(sorted.length * q)] ?? NaN)
 const gatewayUse = async () => (await promisify(execFile)('docker', ['stats', '--no-stream', '--format', '{{.CPUPerc}} {{.MemUsage}}', 'agent-board-gateway-1'])).stdout.trim()
 

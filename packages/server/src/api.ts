@@ -4,12 +4,12 @@ import { Hono } from 'hono'
 import type { Context } from 'hono'
 import { streamSSE } from 'hono/streaming'
 import { z } from 'zod'
+import { approvals } from './approvals.ts'
 import { sign, verify } from './credentials.ts'
 import type { Platform } from './platform.ts'
 import { Refused } from './platform.ts'
-import { canUse, mayUse, PolicySchema, titleOf } from './policy.ts'
+import { mayUse, PolicySchema, titleOf, writableBy } from './policy.ts'
 import type { Mail, Project } from './project.ts'
-import { compileFilter } from './route.ts'
 import { mailboxOf } from './mailbox.ts'
 import { nameOf, PERSON_NAME, personOf } from './people.ts'
 import { snapshot } from './snapshot.ts'
@@ -18,25 +18,20 @@ import { chainTo, consequencesOf, echoesOf, relianceOn, traceIdea, viewOf } from
 const Registration = z.strictObject({
   project: z.string(),
   name: z.string(),
-  capabilities: z.array(z.string().min(1).max(60)).max(50).default([]),
   description: z.string().max(500).default(''),
-})
-const SubscriptionRequest = z.strictObject({
-  event: z.string().min(1).max(200).optional(),
-  forum: z.string().max(40).optional(),
-  filter: z.string().max(1000).optional(),
-  delivery: z.enum(['wake', 'inbox']).default('wake'),
-}).refine(s => s.event !== undefined || s.forum !== undefined, 'subscribe to an event, to a forum, or to both')
-  .refine(s => s.event !== undefined || s.filter === undefined, 'a filter is about the data of an event')
-const KeyRequest = z.strictObject({ projects: z.array(z.string()).min(1), owner: z.string().regex(PERSON_NAME).optional(), days: z.number().positive().max(365).default(30) })
+  interest: z.string().trim().min(1).max(500).optional(),
+  group: z.string().regex(/^[a-z][a-z0-9-]{1,40}$/).optional(),
+  waitsForOthers: z.boolean().optional(),
+}).refine(r => r.interest || (!r.group && !r.waitsForOthers), 'say what interests this agent: a group shares the threads that concern it, and who waits for the others comes in on those')
+const KeyRequest = z.strictObject({ projects: z.array(z.string()).min(1), owner: z.string().regex(PERSON_NAME).optional(), writes: z.array(z.string().max(40)).max(50).optional(), days: z.number().positive().max(365).default(30) })
 const StopRequest = z.strictObject({ reason: z.string().min(1).max(500), by: z.string().min(1).max(100) })
 
-const AnswerRequest = z.strictObject({ by: z.string().regex(PERSON_NAME).optional(), choice: z.string().max(60), comment: z.string().max(5000).default('') })
+const AnswerRequest = z.strictObject({ choice: z.string().max(60), comment: z.string().max(5000).default('') })
 
-/** `by`: who signs it, when the operator writes for somebody. `also`: messages that rest on it without a recorded link. */
-const WrongRequest = z.strictObject({ by: z.string().regex(PERSON_NAME).optional(), reason: z.string().trim().min(1).max(5000), also: z.array(z.string().max(80)).max(200).default([]) })
+/** `also`: messages that rest on it without a recorded link. */
+const WrongRequest = z.strictObject({ reason: z.string().trim().min(1).max(5000), also: z.array(z.string().max(80)).max(200).default([]) })
 const PostRequest = z.strictObject({
-  by: z.string().regex(PERSON_NAME).optional(), title: z.string().trim().min(1).max(200).optional(), text: z.string().trim().min(1).max(20_000),
+  title: z.string().trim().min(1).max(200).optional(), text: z.string().trim().min(1).max(20_000),
   to: z.array(z.string().max(100)).max(50).default([]), data: z.record(z.string(), z.unknown()).default({}), inReplyTo: z.string().max(80).optional(),
 })
 
@@ -86,7 +81,7 @@ export function api(platform: Platform, config: ApiConfig) {
     if (!key) throw new Refused(401, 'invalid or expired enrollment key')
     const { project, ...request } = await read(c, Registration)
     if (!key.projects.includes(project)) throw new Refused(403, `this enrollment key does not cover ${project}`)
-    const { token, expiresAt } = await platform.register(project, { ...request, owner: key.owner })
+    const { token, expiresAt } = await platform.register(project, { ...request, owner: key.owner, writes: key.writes })
     const session = sign(config.secret, { use: 'session', project, agent: request.name, exp: expiresAt })
     return c.json({ recordsUrl: config.publicRecordsUrl, token, session, expiresAt })
   })
@@ -98,21 +93,6 @@ export function api(platform: Platform, config: ApiConfig) {
     if (project.state.agents.get(claims.agent)?.stopped) throw new Refused(403, `${claims.agent} was stopped`)
     return { agent: claims.agent, project }
   }
-
-  app.post('/v1/subscriptions', async c => {
-    const { agent, project } = session(c)
-    const request = await read(c, SubscriptionRequest)
-    if (request.forum && !mayUse(project.policy, request.forum, project.state.agents.get(agent)?.owner)) throw new Refused(403, `${agent} cannot use the forum ${request.forum}`)
-    try {
-      if (request.filter) compileFilter(request.filter)
-    } catch (error) {
-      throw new Refused(400, `invalid filter: ${(error as Error).message.split('\n')[0]}`)
-    }
-    // Same event and filter: same subscription, so an agent can subscribe again each time it starts
-    const id = Buffer.from(JSON.stringify([request.event ?? '', request.filter ?? '', request.forum ?? ''])).toString('base64url')
-    await platform.subscribe(project.name, { id, agent, ...request })
-    return c.json({ id })
-  })
 
   /** Rings an agent when there is mail. Only pointers go through here: the messages stay behind the Gateway. */
   app.get('/v1/inbox', c => {
@@ -142,20 +122,18 @@ export function api(platform: Platform, config: ApiConfig) {
 
   app.get('/v1/agents', c => {
     const { project } = session(c)
-    const capability = c.req.query('capability')
-    return c.json(
-      [...project.state.agents.values()]
-        .filter(a => !a.stopped && (!capability || a.capabilities.includes(capability)))
-        .map(({ name, capabilities, description }) => ({ name, capabilities, description })),
-    )
+    return c.json([...project.state.agents.values()].filter(a => !a.stopped).map(({ name, description, interest }) => ({ name, description, interest })))
   })
 
-  /** The forums this agent can use: what a prompt needs to know where to ask. */
+  /** The forums this agent can write in: what a prompt needs to know where to ask. */
   app.get('/v1/forums', c => {
     const { agent, project } = session(c)
-    const owner = project.state.agents.get(agent)?.owner
-    return c.json(project.policy.forums.filter(f => canUse(f, owner)).map(({ name, title, about }) => ({ name, title: titleOf({ title, name }), about })))
+    const writable = writableBy(project.policy, project.state.agents.get(agent)!)
+    return c.json(project.policy.forums.filter(f => writable.includes(f.name)).map(({ name, title, about }) => ({ name, title: titleOf({ title, name }), about })))
   })
+
+  /** What checks the approvals that people gave. Public: whoever acts on one can check it. */
+  app.get('/v1/jwks', c => c.json(approvals(config.secret).jwks))
 
   // ---- people
 
@@ -182,7 +160,7 @@ export function api(platform: Platform, config: ApiConfig) {
     return c.json({ answered: c.req.param('ref') })
   })
 
-  // ---- the board: the operator sees all of it and writes for anybody, a person sees what they may read and signs as themselves
+  // ---- the board: the operator sees all of it and writes nothing, a person sees what they may read and writes as themselves
 
   const board = (viewerOf: (c: Context) => Viewer) => {
     const routes = new Hono()
@@ -196,13 +174,11 @@ export function api(platform: Platform, config: ApiConfig) {
         if (!decision || !sees(decision.forum)) throw new Refused(404, `no message ${ref}`)
         return decision
       }
-      return { person, project, view: person ? viewOf(project.state, sees) : undefined, sees, mustSee, via: person ? undefined : ('operator' as const) }
+      return { person, project, view: person ? viewOf(project.state, sees) : undefined, sees, mustSee }
     }
-    const signer = (person: string | undefined, by: string | undefined) => {
-      if (person && by && by !== nameOf(person)) throw new Refused(403, `you are ${nameOf(person)}`)
-      const signed = person ?? (by && personOf(by))
-      if (!signed) throw new Refused(400, 'say in whose name')
-      return signed
+    const signer = (person: string | undefined) => {
+      if (!person) throw new Refused(403, 'an operator writes nothing here: open the board as one of the people')
+      return person
     }
     routes.get('/board', c => {
       const { person, projects } = viewerOf(c)
@@ -220,28 +196,27 @@ export function api(platform: Platform, config: ApiConfig) {
       return c.json({ chain: chainTo(state, ref).filter(r => sees(state.decisions.get(r)!.forum)), consequences, echoes: echoesOf(state, ref, view), told: heard.filter(mayHear), untold: heard.filter(a => !mayHear(a)) })
     })
     routes.post('/projects/:project/messages/:ref/wrong', async c => {
-      const { person, project, sees, mustSee, via } = looking(c)
-      const { by, reason, also } = await read(c, WrongRequest)
+      const { person, project, sees, mustSee } = looking(c)
+      const { reason, also } = await read(c, WrongRequest)
       const ref = c.req.param('ref')
       for (const named of [ref, ...also]) mustSee(named)
-      const correction = await platform.correct(project.name, signer(person, by), ref, reason, also, via)
+      const correction = await platform.correct(project.name, signer(person), ref, reason, also)
       const { state } = platform.project(project.name), { got } = viewOf(state, sees)
-      const deliveries = correction.deliveries.filter(d => !person || got(correction.ref, d.agent))
+      const deliveries = correction.deliveries.filter(d => got(correction.ref, d.agent))
       const names = (some: typeof deliveries) => some.map(d => d.agent)
       return c.json({ told: names(deliveries.filter(d => d.mode !== 'dropped')), untold: names(deliveries.filter(d => d.mode === 'dropped')) })
     })
     routes.post('/projects/:project/messages/:ref/answer', async c => {
-      const { person, project, mustSee, via } = looking(c)
-      const { by, choice, comment } = await read(c, AnswerRequest)
+      const { person, project, mustSee } = looking(c)
+      const { choice, comment } = await read(c, AnswerRequest)
       const ref = c.req.param('ref')
       mustSee(ref)
-      await platform.answer(project.name, signer(person, by), ref, choice, comment, via)
+      await platform.answer(project.name, signer(person), ref, choice, comment)
       return c.json({ answered: ref })
     })
     routes.post('/projects/:project/forums/:forum/posts', async c => {
-      const { person, project, via } = looking(c)
-      const { by, ...post } = await read(c, PostRequest)
-      return c.json(await platform.post(project.name, signer(person, by), { forum: c.req.param('forum'), ...post }, via))
+      const { person, project } = looking(c)
+      return c.json(await platform.post(project.name, signer(person), { forum: c.req.param('forum'), ...(await read(c, PostRequest)) }))
     })
     return routes
   }
@@ -267,12 +242,22 @@ export function api(platform: Platform, config: ApiConfig) {
   operator.route('/', board(() => ({ projects: platform.list() })))
   operator.get('/projects', c => c.json(platform.list().map(p => p.name)))
   operator.get('/projects/:project', c => c.json(snapshot(platform.project(c.req.param('project')))))
-  /** A link that opens the board as this person. */
+  const linkFor = (name: string) => `/#token=${sign(config.secret, { use: 'mailbox', person: personOf(name), exp: Date.now() + MAILBOX_DAYS * 86_400_000 })}`
+  /** A link that opens the board as this person, who joins the project. */
   operator.post('/projects/:project/people/:name/link', async c => {
     const name = c.req.param('name')
     if (!PERSON_NAME.test(name)) throw new Refused(400, `invalid name: ${name}`)
     await platform.addPerson(c.req.param('project'), name)
-    return c.json({ path: `/#token=${sign(config.secret, { use: 'mailbox', person: personOf(name), exp: Date.now() + MAILBOX_DAYS * 86_400_000 })}` })
+    return c.json({ path: linkFor(name) })
+  })
+  /** Who one can open the board as. Standing in for a sign-in: whoever holds the operator token can be anybody here. */
+  const people = () => [...new Set(platform.list().flatMap(p => [...p.state.people.values()].map(({ name }) => name)))].sort()
+  operator.get('/projects/:project/try', async c => c.json(await platform.project(c.req.param('project')).tryInterest(z.string().min(1).max(500).parse(c.req.query('interest')))))
+  operator.get('/people', c => c.json(people()))
+  operator.post('/people/:name/link', c => {
+    const name = c.req.param('name')
+    if (!people().includes(name)) throw new Refused(404, `nobody here is called ${name}`)
+    return c.json({ path: linkFor(name) })
   })
   operator.post('/projects/:project/console-access', async c => c.json(await platform.consoleAccess(c.req.param('project'))))
   operator.post('/projects/:project/agents/:agent/stop', async c => {

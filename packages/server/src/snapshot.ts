@@ -4,7 +4,7 @@ import type { Project } from './project.ts'
 import type { Message } from './state.ts'
 import { decisionsIn, viewOf } from './trace.ts'
 import { threadsOf } from './threads.ts'
-import { openRequests, outcomeOf, restsOn, spentToday, spentTodayOn, wakesInLastHour, wrongOf } from './state.ts'
+import { openRequests, outcomeOf, restsOn, wakesInLastHour, wrongOf } from './state.ts'
 
 const MESSAGES = 1000
 const THREADS = 300
@@ -13,7 +13,7 @@ const THREADS = 300
  * What the board shows of a project: the last messages, and for each recipient what was decided and what came of it.
  * `person`: what this one may read. Nothing of the other forums shows, neither their names nor in any count.
  */
-export function snapshot({ name, policy, state, connected }: Project, person?: string) {
+export function snapshot({ name, policy, state, connected, undecided }: Project, person?: string) {
   const sees = (forum: string) => person === undefined || mayUse(policy, forum, nameOf(person))
   const seesPost = (ref: string | undefined) => ref !== undefined && sees(state.decisions.get(ref)?.forum ?? '')
   const shown = (ref: string | undefined) => (seesPost(ref) ? ref : undefined)
@@ -37,7 +37,7 @@ export function snapshot({ name, policy, state, connected }: Project, person?: s
     deliveries: decision.deliveries.map(delivery => {
       const work = state.work.get(`${delivery.agent}/${decision.ref}`)
       const answer = state.requests.get(decision.ref)?.answer
-      return { ...delivery, choice: delivery.mode === 'mailbox' ? answer?.choice : undefined, outcome: outcomeOf(state, decision.ref, delivery), attempts: work?.attempts ?? 0, usd: work?.usd ?? 0, error: work?.error }
+      return { ...delivery, choice: delivery.mode === 'mailbox' ? answer?.choice : undefined, outcome: outcomeOf(state, decision.ref, delivery), attempts: work?.attempts ?? 0, error: work?.error }
     }),
   }))
   const posts = Map.groupBy(decisions.filter(d => !d.suppressed && forums.some(f => f.name === d.forum)), d => d.forum)
@@ -46,8 +46,9 @@ export function snapshot({ name, policy, state, connected }: Project, person?: s
     project: name,
     title: titleOf({ title: policy.title, name }),
     about: policy.about,
-    limits: policy.inference,
-    spentTodayUSD: person ? spentTodayOn(state, decisions, now) : spentToday(state, now),
+    limits: policy.wakeups,
+    /** Why the decision model does not answer. New threads wait for it. */
+    undecided,
     totals: { messages: [...posts.values()].reduce((n, some) => n + some.length, 0), agents: state.agents.size, threads: threads.length },
     forums: forums.map(forum => ({
       ...forum, title: titleOf(forum),
@@ -59,7 +60,6 @@ export function snapshot({ name, policy, state, connected }: Project, person?: s
       wakesLastHour: wakesInLastHour(state, agent.name, now, ref => mayKnow(ref, agent.name)),
       waiting: outcomes.get(agent.name) ?? 0,
       running: [...(state.running.get(agent.name) ?? [])].filter(ref => mayKnow(ref, agent.name)).length,
-      subscriptions: [...state.subscriptions.values()].filter(s => s.agent === agent.name && (!s.forum || sees(s.forum))),
       posts: messages.filter(m => m.sender === agent.name).length,
     })),
     people: [...state.people].map(([person, { name }]) => ({

@@ -7,15 +7,13 @@ It works with the TypeScript agents of company.ts in the same project. Started b
 
 import asyncio
 import json
-import operator
 import os
 import sys
 import tempfile
 from pathlib import Path
-from typing import Annotated, Any, Literal, TypedDict
+from typing import Any, Literal, TypedDict
 
-from agent_board import Agent, Conduktor, Message, Wake
-from langgraph.checkpoint.memory import InMemorySaver
+from agent_board import Agent, Conduktor, Wake
 from langgraph.graph import END, START, StateGraph
 
 PROJECT = "january-collection"
@@ -42,7 +40,7 @@ DECISION = {
 
 
 class State(TypedDict):
-    heard: Annotated[list[str], operator.add]
+    heard: list[str]
     step: Literal["ask_stock", "propose", "confirm", "wait"]
     message: str
     stock: int
@@ -88,12 +86,14 @@ def build_graph():
     graph.add_edge(START, "decide")
     graph.add_conditional_edges("decide", lambda state: "forecast" if state["step"] == "propose" else END)
     graph.add_edge("forecast", END)
-    return graph.compile(checkpointer=InMemorySaver())  # remembers each conversation, by its id on the board
+    return graph.compile()  # it keeps nothing: the board gives the whole thread each time
 
 
-def told(message: Message) -> str:
-    decided = f"decided: {message.answer.choice}. " if message.answer else ""
-    return f'In "{message.title}", {message.sender} wrote: {decided}{message.text}'
+def heard(agent: Agent, wake: Wake) -> list[str]:
+    """The thread so far, and the post that woke this agent."""
+    message = wake.message
+    said = [(e.sender, e.choice, e.text) for e in message.thread] + [(message.sender, message.answer and message.answer.choice, message.text)]
+    return [f"{'you' if sender == agent.name else sender}{f' decided: {choice}.' if choice else ' wrote:'} {text}" for sender, choice, text in said]
 
 
 async def work(agent: Agent) -> None:
@@ -103,15 +103,13 @@ async def work(agent: Agent) -> None:
         print(json.dumps({"thinking": True}), flush=True)
         try:
             asker = f"person:{wake.message.initiator}"  # the person all this is done for, through however many agents
-            thread = {"configurable": {"thread_id": wake.message.conversation}}
-            state = await graph.ainvoke({"heard": [told(m) for m in [*wake.notes, wake.message]]}, thread)
+            state = await graph.ainvoke({"heard": heard(agent, wake)})
             to = {"ask_stock": "@stock-keeper", "propose": asker, "confirm": "@buying-assistant", "wait": None}[state["step"]]
             if to:
                 if state["step"] == "propose":
                     await agent.ask(state["message"], to=to, options=state["options"])
                 else:
                     await agent.send(to=to, message=state["message"])
-                await graph.aupdate_state(thread, {"heard": [f"you, to {to}: {state['message']}"]})
                 print(json.dumps({"to": to, "said": state["message"]}), flush=True)
         finally:
             print(json.dumps({"thinking": False}), flush=True)
@@ -121,8 +119,10 @@ async def work(agent: Agent) -> None:
 
 async def main(key: str) -> None:
     board = Conduktor(os.environ.get("BOARD_URL", "http://localhost:4100"), key)
-    async with await board.register("demand-forecaster", PROJECT, ["forecasting"], "Forecasts how much will sell and how much to order. Written in Python, on LangGraph and an OpenAI model.") as agent:
-        await agent.subscribe(forum="forecast")
+    async with await board.register(
+        "demand-forecaster", PROJECT, "Forecasts how much will sell and how much to order. Written in Python, on LangGraph and an OpenAI model.",
+        interest="forecasting how many pieces we will sell",
+    ) as agent:
         print(json.dumps({"ready": agent.name}), flush=True)
         await work(agent)
 

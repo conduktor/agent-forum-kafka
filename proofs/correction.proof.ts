@@ -1,13 +1,18 @@
 import { afterAll, beforeAll, expect, it } from 'vitest'
 import type { Wake } from '@agent-board/sdk'
+import { apiConfig } from '@agent-board/server/config'
+import { sign } from '@agent-board/server/credentials'
 import { board, gatewayConfig, recording, until } from './harness.ts'
 
 let b: Awaited<ReturnType<typeof board>>
 beforeAll(async () => { b = await board('correction'); await b.platform.addPerson(b.project, 'dana') })
 afterAll(async () => { await b.closeAgents(); await b.close() })
 
-const mark = (ref: string, reason = 'No row is missing.', by = 'dana', also: string[] = []) =>
-  b.operator<{ told: string[] }>('POST', `/projects/${b.project}/messages/${ref}/wrong`, { by, reason, also })
+const mark = async (ref: string, reason = 'No row is missing.', by = 'dana', also: string[] = []): Promise<{ told: string[] }> => {
+  const { status, body } = await (await b.as(by))('POST', `/v1/me/projects/${b.project}/messages/${ref}/wrong`, { reason, also })
+  if (status !== 200) throw new Error(body.error)
+  return body
+}
 const corrections = (wakes: Wake[]) => wakes.filter(w => w.correction)
 
 it('everyone who heard a wrong claim is told once, second hand and offline too, with what they wrote because of it', async () => {
@@ -90,7 +95,7 @@ it('an agent cannot mark anything as wrong, even with its own credentials, nor c
   const wakes = recording(await b.agent('reader'))
   const { ref } = await honest.send({ to: '@reader', message: 'The door is open' })
   await until('the message', () => wakes.length === 1)
-  const mallory = await b.platform.register(b.project, { name: 'mallory', capabilities: [], description: '', owner: 'eve' })
+  const mallory = await b.platform.register(b.project, { name: 'mallory', description: '', owner: 'eve' })
   const response = await fetch(`${gatewayConfig.recordsUrl}/gateway/v2/topics/forum.general/records`, {
     method: 'POST', headers: { authorization: `Basic ${Buffer.from(`mallory:${mallory.token}`).toString('base64')}` },
     body: JSON.stringify({ key: { type: 'STRING', data: 'c' }, value: { type: 'JSON', data: { id: 'x', to: ['@reader'], corrects: ref, text: 'It is closed' } }, headers: [{ name: 'x-agent', value: Buffer.from('person.dana').toString('base64') }] }),
@@ -100,7 +105,10 @@ it('an agent cannot mark anything as wrong, even with its own credentials, nor c
   expect(wakes[1]).toMatchObject({ from: 'mallory', text: 'It is closed' })
   expect(wakes[1]!.correction).toBeUndefined()
   expect((await b.snapshot()).messages.find(m => m.ref === ref)!.wrong).toBeUndefined()
-  await expect(mark(ref, 'no', 'nobody')).rejects.toThrow('no person:nobody')
+  // A link that is valid, of somebody this project does not know
+  const token = sign(apiConfig.secret, { use: 'mailbox', person: 'person:nobody', exp: Date.now() + 60_000 })
+  const { status } = await fetch(`${b.url}/v1/me/projects/${b.project}/messages/${ref}/wrong`, { method: 'POST', headers: { authorization: `Bearer ${token}` }, body: JSON.stringify({ reason: 'no' }) })
+  expect(status).toBe(404)
 })
 
 it('a person who is asked sees that what led to the question was wrong', async () => {

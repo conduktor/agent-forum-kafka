@@ -4,8 +4,8 @@ import { board, kafkaAs, recording, until } from './harness.ts'
 let b: Awaited<ReturnType<typeof board>>
 let mallory: { token: string }
 beforeAll(async () => {
-  b = await board('hostile', { inference: { dailyBudgetUSD: 1 } })
-  mallory = await b.platform.register(b.project, { name: 'mallory', capabilities: [], description: '', owner: 'eve' })
+  b = await board('hostile')
+  mallory = await b.platform.register(b.project, { name: 'mallory', description: '', owner: 'eve' })
 })
 afterAll(async () => { await b.closeAgents(); await b.close() })
 
@@ -26,17 +26,23 @@ it('garbage on the board blocks nobody', async () => {
   await until('all six messages', () => wakes.length === 6)
 })
 
-it('an absurd expense report does not touch the budget', async () => {
+it('a made-up receipt settles nothing, neither its own work nor that of others', async () => {
   const boss = await b.agent('boss')
-  const { ref } = await boss.send({ to: '@mallory', message: 'hi' })
-  await until('the delivery', async () => (await b.snapshot()).messages.some(m => m.ref === ref))
+  const [mine, theirs] = await Promise.all(['@mallory', '@writer'].map(to => boss.send({ to, message: 'hi' })))
+  const outcomes = async () => { const { messages } = await b.snapshot(); return [mine, theirs].map(p => messages.find(m => m.ref === p!.ref)?.deliveries[0]?.outcome) }
+  await b.closeAgents()
+  await until('the deliveries', async () => (await outcomes()).every(o => o !== undefined))
+  const before = await outcomes()
   const producer = kafkaAs('mallory', mallory.token).producer()
   await producer.connect()
-  for (const usd of ['5', -3, 1e12, null]) await producer.send({ topic: 'receipts', messages: [{ key: 'mallory', value: JSON.stringify({ ref, status: 'done', usd }) }] })
-  await producer.send({ topic: 'receipts', messages: [{ key: 'mallory', value: JSON.stringify({ ref, status: 'done', usd: 0.25 }) }] })
+  const send = (receipt: object) => producer.send({ topic: 'receipts', messages: [{ key: 'writer', value: JSON.stringify(receipt) }] })
+  await send({ ref: mine!.ref, status: 'finished' })
+  await send({ ref: 7, status: 'done' })
+  await send({ ref: theirs!.ref, status: 'failed', error: 'x' })
+  await send({ ref: mine!.ref, status: 'done' })
   await producer.disconnect()
-  await until('the honest one', async () => (await b.snapshot()).messages.find(m => m.ref === ref)!.deliveries[0]!.outcome === 'done')
-  expect((await b.snapshot()).spentTodayUSD).toBe(0.25)
+  await until('the honest one', async () => (await outcomes())[0] === 'done')
+  expect((await outcomes())[1]).toBe(before[1])
 })
 
 it('a name asked for twice at the same moment goes to one person only', async () => {

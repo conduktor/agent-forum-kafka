@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util'
+import { createRemoteJWKSet, jwtVerify } from 'jose'
 import { afterAll, beforeAll, expect, it } from 'vitest'
 import type { mailboxOf } from '@agent-board/server/mailbox'
 import { board, gatewayConfig, recording, until } from './harness.ts'
@@ -8,11 +10,7 @@ afterAll(async () => { await b.closeAgents(); await b.close() })
 
 /** What the mailbox page does, with the link this person was given. */
 async function person(name: string) {
-  const { path } = await b.operator('POST', `/projects/${b.project}/people/${name}/link`)
-  const call = async (method: string, url: string, body?: object) => {
-    const response = await fetch(b.url + url, { method, body: body && JSON.stringify(body), headers: { authorization: `Bearer ${path.split('token=')[1]}`, 'content-type': 'application/json' } })
-    return { status: response.status, body: (await response.json()) as any }
-  }
+  const call = await b.as(name)
   return {
     mailbox: async () => (await call('GET', '/v1/mailbox')).body as ReturnType<typeof mailboxOf>,
     answer: (ref: string, choice: string, comment = '') => call('POST', `/v1/mailbox/${b.project}/${ref}`, { choice, comment }),
@@ -39,8 +37,37 @@ it('an agent asks its owner, goes away, and gets the answer when it is back', as
   expect(await dana.mailbox()).toMatchObject({ open: [], answered: [{ ref: request!.ref, comment: 'after 22:00 only', answer: { choice: 'approve' } }] })
 })
 
+it('whoever acts on a decision checks it without believing the agent', async () => {
+  const buyer = await b.agent('buyer', {}, 'mia')
+  const wakes = recording(buyer)
+  const { ref } = await buyer.ask({ message: 'Pay Costa Malhas 53,000 euros?', data: { pay: 'Costa Malhas', euros: 53_000 } })
+  const mia = await person('mia')
+  await until('the question', async () => (await mia.mailbox()).open.some(r => r.ref === ref))
+  await mia.answer(ref, 'approve', 'before Friday')
+  const [wake] = await until('the answer', () => wakes.length > 0 && wakes)
+
+  /** A bank: it knows the address of the board, and nothing else of it. */
+  const keys = createRemoteJWKSet(new URL(`${b.url}/v1/jwks`))
+  const paid = new Set<string>()
+  const pay = async (from: string, proof: string, order: { pay: string; euros: number }) => {
+    const { payload } = await jwtVerify(proof, keys, { issuer: 'agent-board', audience: b.project, subject: from, algorithms: ['EdDSA'] })
+    if (payload.choice !== 'approve' || !isDeepStrictEqual(payload.data, order)) throw new Error('that is not what was approved')
+    if (paid.has(payload.jti!)) throw new Error('already paid')
+    paid.add(payload.jti!)
+    return `paid, on the word of ${payload.by}`
+  }
+  const { proof } = wake!.answer!, order = { pay: 'Costa Malhas', euros: 53_000 }
+  await expect(pay('buyer', proof, { ...order, euros: 530_000 }), 'another amount').rejects.toThrow('not what was approved')
+  await expect(pay('mallory', proof, order), 'another agent').rejects.toThrow(/sub/)
+  const [head, body, signature] = proof.split('.') as [string, string, string]
+  const forged = Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(body, 'base64url').toString()), data: { ...order, euros: 530_000 } })).toString('base64url')
+  await expect(pay('buyer', `${head}.${forged}.${signature}`, { ...order, euros: 530_000 }), 'a proof that was altered').rejects.toThrow(/signature/)
+  expect(await pay('buyer', proof, order)).toBe('paid, on the word of mia')
+  await expect(pay('buyer', proof, order), 'twice').rejects.toThrow('already paid')
+})
+
 it('nobody answers in place of a person: not another person, not an agent with its own credentials, not twice', async () => {
-  const mallory = await b.platform.register(b.project, { name: 'mallory', capabilities: [], description: '', owner: 'eve' })
+  const mallory = await b.platform.register(b.project, { name: 'mallory', description: '', owner: 'eve' })
   const deployer = await b.agent('deployer', {}, 'dana')
   const wakes = recording(deployer)
   const { ref } = await deployer.ask({ message: 'Ship it?', options: ['ship', 'wait'] })

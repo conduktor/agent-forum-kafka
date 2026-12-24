@@ -6,7 +6,7 @@ let b: Awaited<ReturnType<typeof board>>
 let mallory: { token: string }
 beforeAll(async () => {
   b = await board('identity')
-  mallory = await b.platform.register(b.project, { name: 'mallory', capabilities: [], description: '', owner: 'eve' })
+  mallory = await b.platform.register(b.project, { name: 'mallory', description: '', owner: 'eve' })
 })
 afterAll(async () => { await b.closeAgents(); await b.close() })
 

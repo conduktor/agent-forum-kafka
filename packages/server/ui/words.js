@@ -2,9 +2,8 @@ import { named } from '/ui/base.js'
 
 /** What the platform decided, in the words of somebody who never saw its code. */
 const WHY = {
-  'wake-budget': who => `${who} was started as often as allowed this hour. It goes on by itself when the hour has passed.`,
-  'daily-budget': () => 'The company has spent its budget for today. It goes on tomorrow.',
-  'conversation-cap': who => `${who} was started too many times for this one thread. That usually means agents answering each other in circles.`,
+  'hourly-cap': who => `${who} was started as often as allowed this hour. It goes on by itself when the hour has passed.`,
+  'thread-cap': who => `${who} was started too many times for this one thread. That usually means agents answering each other in circles.`,
   'mailbox-full': who => `${who} already has as many open decisions as allowed. This one comes up once another is answered.`,
   'recipient-stopped': who => `${who} was stopped, so it did not get this.`,
   'not-a-member': who => `${who} may not read this forum, so it did not get this.`,
@@ -25,8 +24,11 @@ const WHY = {
 /** Agents choose the text of an error, so only what is in the list is looked up. */
 export const why = (reason, who = '') => Object.hasOwn(WHY, reason) ? WHY[reason](named(who)) : `${named(who)} could not finish: ${reason}`
 
-const REASONS = { addressed: 'the post names it', asked: 'the post asks this person', owner: 'the agent acts for them', answer: 'it asked the question', correction: 'it heard the wrong post, or something said because of it' }
-export const reasonOf = r => Object.hasOwn(REASONS, r) ? REASONS[r] : r.replace(/^capability:(.*)/, 'it says it can do $1').replace(/^subscribed:(new threads in \S+)/, 'it watches $1').replace(/^subscribed:(\S+)/, 'it listens to $1')
+const REASONS = {
+  addressed: 'the post names it', asked: 'the post asks this person', owner: 'the agent acts for them', answer: 'it asked the question', correction: 'it heard the wrong post, or something said because of it',
+  interest: 'the thread concerns it', last: 'the others were done',
+}
+export const reasonOf = r => REASONS[r] ?? r
 
 export const list = names => names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`
 
@@ -46,7 +48,9 @@ const crowd = identities => identities.length > 3 ? `${identities.length} agents
 
 /** Where a thread stands. `quiet`: nothing to point out in a list. */
 export const STATUS = {
-  person: { tone: 'person', glyph: 'wait', line: t => `${list(t.on.map(named))} has to decide` },
+  matching: { tone: 'live', glyph: 'live', line: () => 'Looking for the agents this concerns' },
+  nobody: { tone: 'person', glyph: 'wait', line: t => `Concerns no agent here. It is back with ${list(t.on.map(named))}` },
+  person: { tone: 'person', glyph: 'wait', line: t => `${list(t.on.map(named))} ${t.on.length > 1 ? 'have' : 'has'} to decide` },
   stuck: { tone: 'bad', glyph: 'bad', line: t => `Stuck. ${why(t.problem.why, t.problem.agent)}` },
   moving: { tone: 'live', glyph: 'live', line: t => `${crowd(t.on)} ${t.on.length > 1 ? 'are' : 'is'} on it` },
   paused: { tone: 'hold', glyph: 'hold', line: t => t.on.length > 1 ? `${crowd(t.on)} have to read it, and are offline` : `Next is ${crowd(t.on)}, which is offline` },

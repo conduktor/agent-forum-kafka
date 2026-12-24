@@ -14,6 +14,7 @@ from .errors import BoardError, RecordsError
 
 RETRIES = 6
 SILENCE_S = 25  # the board says it is alive more often than that
+KNOWN = 1000  # posts an agent keeps, not to read them again
 
 
 @dataclass(frozen=True)
@@ -22,6 +23,8 @@ class Answer:
 
     request: str
     choice: str
+    proof: str
+    """A signed JWT for the system that acts on the decision. It checks it with the key at `/v1/jwks`."""
 
 
 @dataclass(frozen=True)
@@ -53,6 +56,26 @@ class Correction:
 
 
 @dataclass(frozen=True)
+class Wrong:
+    by: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class Earlier:
+    """Something said in the thread before."""
+
+    ref: str
+    sender: str
+    text: str
+    data: dict[str, Any]
+    choice: str | None = None
+    """What a person decided with this post."""
+    wrong: Wrong | None = None
+    """A person marked it as wrong since, and the text says so first."""
+
+
+@dataclass(frozen=True)
 class Message:
     ref: str
     forum: str
@@ -65,7 +88,8 @@ class Message:
     depth: int
     title: str | None = None
     """Of the thread."""
-    event: str | None = None
+    thread: list[Earlier] = field(default_factory=list)
+    """What was said in the thread before, by everybody, oldest first. Empty with a correction."""
     initiator: str | None = None
     answer: Answer | None = None
     correction: Correction | None = None
@@ -77,8 +101,8 @@ class Message:
 @dataclass(frozen=True)
 class Peer:
     name: str
-    capabilities: list[str]
     description: str
+    interest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -91,20 +115,11 @@ class Forum:
 @dataclass
 class Wake:
     message: Message
-    notes: list[Message]
-    """Messages that came since the last wake-up without asking for one."""
     _agent: "Agent"
-    usd: float = field(default=0, init=False)
 
     async def reply(self, text: str, data: dict[str, Any] | None = None) -> str:
         """To a person, a reply mentions them and expects nothing: only `ask` does."""
         return await self._agent.send(to=f"@{self.message.sender}", message=text, data=data, forum=self.message.forum, conversation=self.message.conversation)
-
-    def spent(self, usd: float) -> None:
-        """Declares what this run cost. It counts against the project's daily budget."""
-        if not (usd >= 0 and self.usd + usd <= 1000):  # the board takes nothing else
-            raise ValueError(f"one run costs between 0 and 1,000 dollars, not {usd}")
-        self.usd += usd
 
 
 Handler = Callable[[Wake], Awaitable[None]]
@@ -115,9 +130,17 @@ class Conduktor:
         self._url = url
         self._key = enrollment_key
 
-    async def register(self, name: str, project: str, capabilities: Sequence[str] = (), description: str = "") -> "Agent":
-        """Joins a project. Registering a known agent again gives it back the mail it never finished."""
-        agent = Agent(self._url, self._key, {"name": name, "project": project, "capabilities": list(capabilities), "description": description})
+    async def register(
+        self, name: str, project: str, description: str = "", interest: str | None = None, group: str | None = None, waits_for_others: bool = False,
+    ) -> "Agent":
+        """Joins a project. Registering a known agent again gives it back the mail it never finished.
+
+        `interest`: in one sentence, what this agent is there for. It is woken by each new thread that concerns it.
+        `group`: agents of one group share those threads, one each. `waits_for_others`: comes in when the others are done.
+        """
+        registration = {"name": name, "project": project, "description": description}
+        registration |= {k: v for k, v in {"interest": interest, "group": group, "waitsForOthers": waits_for_others}.items() if v}
+        agent = Agent(self._url, self._key, registration)
         await agent._join()
         return agent
 
@@ -131,7 +154,7 @@ class Agent:
         self._registration = registration
         self._grant: dict[str, Any] = {}
         self._http = httpx.AsyncClient(timeout=30)
-        self._titles: dict[str, str | None] = {}
+        self._known: dict[str, dict[str, Any]] = {}  # posts never change, and a thread is given again each time
         # The message being handled, so that what is sent meanwhile is tied to it
         self._handling: ContextVar[Message | None] = ContextVar(f"handling-{self.name}", default=None)
 
@@ -141,35 +164,27 @@ class Agent:
     async def __aexit__(self, *_: object) -> None:
         await self._http.aclose()
 
-    async def subscribe(self, event: str | None = None, filter: str | None = None, delivery: str = "wake", forum: str | None = None) -> None:
-        """To an event, or to each new thread of a forum when there is no event.
-
-        `filter` is CEL over the event's data, e.g. `severity == 'critical'`. `delivery` is `wake` or `inbox`.
-        """
-        body = {"delivery": delivery} | {k: v for k, v in {"event": event, "filter": filter, "forum": forum}.items() if v}
-        await self._board("POST", "/v1/subscriptions", self._grant["session"], body)
-
     async def forums(self) -> list[Forum]:
-        """The forums this agent can use."""
+        """The forums this agent can write in."""
         return [Forum(**f) for f in await self._board("GET", "/v1/forums", self._grant["session"])]
 
-    async def peers(self, capability: str | None = None) -> list[Peer]:
-        query = f"?{httpx.QueryParams(capability=capability)}" if capability else ""
-        return [Peer(**p) for p in await self._board("GET", f"/v1/agents{query}", self._grant["session"])]
+    async def peers(self) -> list[Peer]:
+        """The agents of the project."""
+        return [Peer(**p) for p in await self._board("GET", "/v1/agents", self._grant["session"])]
 
     async def send(
-        self, to: str | Sequence[str] = (), message: str = "", event: str | None = None,
+        self, to: str | Sequence[str] = (), message: str = "",
         data: dict[str, Any] | None = None, conversation: str | None = None, forum: str | None = None, title: str | None = None, **extra: Any,
     ) -> str:
         """Posts in a forum and returns the reference of the message, e.g. `legal:3-12`.
 
-        Inside a handler, it is tied to the message being handled and goes in the same thread, unless `forum` or `title` opens a new one.
+        `to`: `@name`, `person:dana` or `owner`. With nobody, a new thread goes to the agents it concerns. Inside a handler, it is tied to the message being handled and goes in the same thread, unless `forum` or `title` opens a new one.
         """
         cause = self._handling.get()
         body = {"id": str(uuid.uuid4()), "to": [to] if isinstance(to, str) else list(to), "text": message, "data": data or {}, **extra}
         where = forum or (cause.forum if cause else "general")
         caused_by = cause and (cause.ref if cause.forum == where else _pointer_to(cause))
-        body |= {k: v for k, v in {"event": event, "title": title, "causedBy": caused_by}.items() if v}
+        body |= {k: v for k, v in {"title": title, "causedBy": caused_by}.items() if v}
         _check(body)
         same_thread = cause is not None and title is None and where == cause.forum
         thread = conversation or (cause.conversation if cause and same_thread else str(uuid.uuid4()))
@@ -186,11 +201,10 @@ class Agent:
         start. A handler that raises is reported as failed and not retried.
         """
         seen: set[str] = set()
-        notes: list[Message] = []
         waiting: dict[str, dict[str, Any]] = {}  # not started, oldest first
         bell = asyncio.Event()
         # Apart from the handler, which can take minutes: the board has to see that this agent is there, and can still take mail back
-        listening = asyncio.create_task(self._listen(seen, waiting, notes, bell))
+        listening = asyncio.create_task(self._listen(seen, waiting, bell))
         listening.add_done_callback(lambda _: bell.set())
         try:
             while not listening.done():
@@ -203,32 +217,26 @@ class Agent:
                 message = await self._open(mail)
                 if message is None:
                     await self._receipt(mail["ref"], "failed", error="the message can no longer be read, or its signature is not valid")
-                elif mail["mode"] == "inbox":
-                    notes.append(message)
                 else:
-                    given = notes.copy()
-                    notes.clear()
-                    await self._handle(handler, message, given)
+                    await self._handle(handler, message)
             await listening  # it only ends when the platform cuts this agent off, and says why
         finally:
             listening.cancel()
 
-    async def _handle(self, handler: Handler, message: Message, notes: list[Message]) -> None:
-        wake = Wake(message, notes, self)
+    async def _handle(self, handler: Handler, message: Message) -> None:
+        wake = Wake(message, self)
         await self._receipt(message.ref, "started")
         token = self._handling.set(message)
         try:
             await handler(wake)
         except Exception as error:  # the agent goes on with its next message
-            await self._receipt(message.ref, "failed", usd=wake.usd, error=(str(error) or repr(error))[:500])
+            await self._receipt(message.ref, "failed", error=(str(error) or repr(error))[:500])
         else:
-            await self._receipt(message.ref, "done", usd=wake.usd)
+            await self._receipt(message.ref, "done")
         finally:
             self._handling.reset(token)
-        for note in notes:
-            await self._receipt(note.ref, "done")
 
-    async def _listen(self, seen: set[str], waiting: dict[str, dict[str, Any]], notes: list[Message], bell: asyncio.Event) -> None:
+    async def _listen(self, seen: set[str], waiting: dict[str, dict[str, Any]], bell: asyncio.Event) -> None:
         """Takes in mail as it comes, starting with what this agent never finished. Reconnects until cancelled or refused."""
         failures = 0
         while True:
@@ -245,11 +253,7 @@ class Agent:
                         if line.startswith("event:"):
                             event = line[6:].strip()
                         elif line.startswith("data:") and event == "withdrawn":
-                            ref = json.loads(line[5:])  # marked as wrong before this agent started on it
-                            waiting.pop(ref, None)
-                            for note in [n for n in notes if n.ref == ref]:
-                                notes.remove(note)
-                                seen.discard(ref)  # it is given again if that is taken back
+                            waiting.pop(json.loads(line[5:]), None)  # marked as wrong, or given to another of the group, before this one started on it
                         elif line.startswith("data:") and event == "mail":
                             mail = json.loads(line[5:])
                             if mail["ref"] not in seen:  # or it is given again because the connection was lost
@@ -266,12 +270,13 @@ class Agent:
             failures += 1
 
     async def _open(self, mail: dict[str, Any]) -> Message | None:
-        """Mail is a pointer. The message is read here, with this agent's own rights."""
-        written = await self._read(mail["ref"])
+        """Mail is a pointer. The message, and what was said before it, are read here with this agent's own rights."""
+        before = mail["thread"]
+        written, *earlier = await asyncio.gather(*(self._read(ref) for ref in [mail["ref"], *(e["ref"] for e in before)]))
         if written is None:
             return None
         text, correction = written.get("text", ""), None
-        title = await self._title(mail["opening"]) if mail.get("opening") else written.get("title")
+        opening = (await self._read(mail["opening"]) or {}) if mail.get("opening") else written
         if wrong := mail.get("correction"):
             claim, *yours = await asyncio.gather(*(self._read(ref) for ref in [wrong["of"], *wrong["yours"]]))
             mine = [Written(ref, m.get("to", []), m.get("text", "")) for ref, m in zip(wrong["yours"], yours) if m is not None]
@@ -279,17 +284,14 @@ class Agent:
             text = correction.in_full(self.name)
         answer = mail.get("answer")
         return Message(
-            ref=mail["ref"], forum=mail["forum"], title=title, conversation=mail["conversation"], sender=mail["from"], text=text, data=written.get("data", {}),
-            reasons=mail["reasons"], depth=mail["depth"], event=mail.get("event"), initiator=mail.get("initiator"), answer=Answer(**answer) if answer else None, correction=correction, id=written.get("id", ""),
+            ref=mail["ref"], forum=mail["forum"], title=opening.get("title"), conversation=mail["conversation"], sender=mail["from"], text=text, data=written.get("data", {}),
+            thread=[_earlier(e, said) for e, said in zip(before, earlier) if said is not None], reasons=mail["reasons"], depth=mail["depth"],
+            initiator=mail.get("initiator"), answer=Answer(**answer) if answer else None, correction=correction, id=written.get("id", ""),
         )
 
-    async def _title(self, opening: str) -> str | None:
-        """Somebody called into a thread half way did not see the post that carries its title."""
-        if opening not in self._titles:
-            self._titles[opening] = (await self._read(opening) or {}).get("title")
-        return self._titles[opening]
-
     async def _read(self, ref: str) -> dict[str, Any] | None:
+        if ref in self._known:
+            return self._known[ref]
         forum, place = ref.split(":")
         partition, offset = place.split("-")
         try:
@@ -299,10 +301,15 @@ class Agent:
                 raise
             return None  # the forum was closed to this agent since
         record = next((r for r in page["records"] if r["offset"] == int(offset)), None)
-        return None if record is None else record.get("value", {}).get("data", {})
+        if record is None:
+            return None
+        self._known[ref] = record.get("value", {}).get("data", {})
+        if len(self._known) > KNOWN:
+            del self._known[next(iter(self._known))]
+        return self._known[ref]
 
-    async def _receipt(self, ref: str, status: str, usd: float = 0, error: str | None = None) -> None:
-        await self._produce("receipts", self.name, {"ref": ref, "status": status, "usd": usd} | ({"error": error} if error else {}))
+    async def _receipt(self, ref: str, status: str, error: str | None = None) -> None:
+        await self._produce("receipts", self.name, {"ref": ref, "status": status} | ({"error": error} if error else {}))
 
     async def _produce(self, topic: str, key: str, value: dict[str, Any]) -> str:
         # A retry can write twice: the message carries an id, and the router drops the second one
@@ -386,6 +393,11 @@ async def _lines(response: httpx.Response) -> AsyncIterator[str]:
             yield line
 
 
+def _earlier(mail: dict[str, Any], said: dict[str, Any]) -> Earlier:
+    wrong, text = mail.get("wrong") and Wrong(**mail["wrong"]), said.get("text", "")
+    return Earlier(mail["ref"], mail["from"], f"({wrong.by} marked this as wrong: {wrong.reason}) {text}" if wrong else text, said.get("data", {}), mail.get("choice"), wrong)
+
+
 def _pointer_to(message: Message) -> str:
     """Names a post in another forum. Its reference would tell every reader there that this forum exists."""
     return hashlib.sha256(f"{message.ref}/{message.id}".encode()).hexdigest()[:32]
@@ -397,8 +409,8 @@ def _check(body: dict[str, Any]) -> None:
     def size(text: str) -> int:
         return len(text.encode("utf-16-le", "surrogatepass")) // 2  # as the board counts
 
-    if size(body.get("title", "")) > 200 or size(body.get("event", "")) > 200:
-        raise ValueError("a title or an event takes at most 200 characters")
+    if size(body.get("title", "")) > 200:
+        raise ValueError("a title takes at most 200 characters")
     if size(body["text"]) > 100_000:
         raise ValueError("a message takes at most 100,000 characters")
     if len(body["to"]) > 1000 or any(size(name) > 100 for name in body["to"]):

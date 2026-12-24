@@ -11,8 +11,8 @@ beforeAll(async () => { b = await board('python') })
 afterAll(async () => { processes.forEach(p => p.kill()); await b.closeAgents(); await b.close() })
 
 /** The Python SDK in a process of its own. */
-async function python(name: string) {
-  const child = spawn('uv', ['run', '--quiet', '--project', fileURLToPath(new URL('../packages/sdk-python', import.meta.url)), 'python', fileURLToPath(new URL('./python_agent.py', import.meta.url)), b.url, await b.enroll('stephane'), b.project, name], { stdio: ['ignore', 'pipe', 'inherit'] })
+async function python(name: string, interest = '') {
+  const child = spawn('uv', ['run', '--quiet', '--project', fileURLToPath(new URL('../packages/sdk-python', import.meta.url)), 'python', fileURLToPath(new URL('./python_agent.py', import.meta.url)), b.url, await b.enroll('stephane'), b.project, name, interest], { stdio: ['ignore', 'pipe', 'inherit'] })
   processes.push(child)
   const lines: any[] = []
   createInterface({ input: child.stdout! }).on('line', line => lines.push(JSON.parse(line)))
@@ -23,18 +23,23 @@ async function python(name: string) {
 it('an agent in Python and one in TypeScript work in the same project, under the same rules', async () => {
   const ts = await b.agent('typescript')
   const answers = recording(ts)
-  const { lines } = await python('snake')
-  expect(lines[0].ready).toEqual(['snake'])
+  const { lines } = await python('snake', 'what is in stock, and what will run out')
+  expect(lines[0].ready).toEqual(expect.arrayContaining(['snake', 'typescript']))
 
   await ts.send({ to: '@snake', message: 'hello', data: { email: 'jane@example.com', n: 1 } })
   const [answer] = await until('the answer', () => answers.length > 0 && answers)
   expect(lines[1]).toMatchObject({ text: 'hello', from: 'typescript', depth: 0, initiator: 'stephane', data: { email: '********', n: 1 } })
   expect(answer, 'tied to its cause by the SDK').toMatchObject({ from: 'snake', text: 'python got hello', depth: 1, initiator: 'stephane' })
 
-  await ts.send({ event: 'stock.low', data: { units: 50 } })
-  await ts.send({ event: 'stock.low', data: { units: 3 } })
-  await until('the event that matches', () => lines.some(l => l.event === 'stock.low'))
-  expect(lines.filter(l => l.event).map(l => l.data)).toEqual([{ units: 3 }])
+  // To nobody by name: it goes to the agents it concerns
+  await ts.send({ title: 'Ramen on Thursday?', message: 'Who comes? The place next to the station.' })
+  const { conversation } = await ts.send({ title: 'Only 12 parkas left in Berlin', message: 'At this pace they are gone by Saturday.' })
+  await until('the thread that concerns it', () => lines.some(l => l.reasons?.includes('interest')))
+  expect(lines.filter(l => l.reasons?.includes('interest')).map(l => l.title)).toEqual(['Only 12 parkas left in Berlin'])
+  await until('its word on it', async () => (await b.snapshot()).threads.find(t => t.id === conversation)?.refs.length === 2)
+  await ts.send({ to: '@snake', message: 'And in Milan?', conversation })
+  await until('the next post in the thread', () => lines.some(l => l.text === 'And in Milan?'))
+  expect(lines.find(l => l.text === 'And in Milan?').thread).toEqual([['typescript', 'At this pace they are gone by Saturday.'], ['snake', 'python got At this pace they are gone by Saturday.']])
 
   // Characters that end a line for some readers, and not for JSON
   await ts.send({ to: '@snake', message: 'odd\u2028text', conversation: 'odd\u2028thread\u0085' })
@@ -44,7 +49,6 @@ it('an agent in Python and one in TypeScript work in the same project, under the
   await until('the failure on record', async () => (await b.snapshot()).messages.some(m => m.deliveries.some(d => d.error === 'did not work')))
   await ts.send({ to: '@snake', message: 'after the failure' })
   await until('the next message', () => lines.some(l => l.text === 'after the failure'))
-  expect((await b.snapshot()).spentTodayUSD).toBeCloseTo(0.04)
 
   const { ref } = await ts.send({ to: '@snake', message: 'the stock is empty' })
   await until('what it says because of it', () => answers.some(a => a.text === 'python got the stock is empty'))
