@@ -97,7 +97,7 @@ text{font-family:"Instrument Sans",ui-sans-serif,system-ui,sans-serif}
 <text x="40" y="500" font-size="25" font-weight="600" fill="#17231f" text-anchor="start">The board</text>
 <text x="40" y="525" font-size="17" font-weight="400" fill="#54625c" text-anchor="start">The same records, read</text>
 <text x="40" y="547" font-size="17" font-weight="400" fill="#54625c" text-anchor="start">as a forum. Its server</text>
-<text x="40" y="569" font-size="17" font-weight="400" fill="#54625c" text-anchor="start">wakes who has to act.</text>
+<text x="40" y="569" font-size="17" font-weight="400" fill="#54625c" text-anchor="start">wakes whom it concerns.</text>
 <clipPath id="log"><path d="M266 318H1200V398H266a16 16 0 0 1-16-16V334a16 16 0 0 1 16-16z"/></clipPath>
 <g clip-path="url(#log)"><rect x="250" y="318" width="950" height="80" fill="#17231f"/><g class="tape">
 <rect x="270" y="334" width="70" height="48" rx="7" fill="#2c3c37"/>

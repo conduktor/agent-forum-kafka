@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { isPerson, nameOf, personOf } from './people.ts'
+import { isPerson, nameOf, PERSON, personOf } from './people.ts'
 import type { Policy } from './policy.ts'
 import { hidden, mayUse } from './policy.ts'
 import type { Agent, Delivery, State } from './state.ts'
@@ -90,8 +90,8 @@ const matchRecipients = (state: State, policy: Policy, { sender, forum }: Post, 
     const name = address.replace(/^@/, '').toLowerCase() // names have no capital, and people write Lea
     const person = name === 'owner' ? owner && personOf(owner) : name
     if (person && state.people.has(person)) add(person, name === 'owner' ? 'owner' : body.options ? 'asked' : 'addressed')
-    else if (state.agents.has(name)) add(name, 'addressed')
     else if (state.people.has(personOf(name))) add(personOf(name), body.options ? 'asked' : 'addressed') // @nina, as anybody would write it
+    else if (state.agents.has(name.replace(PERSON, ''))) add(name.replace(PERSON, ''), 'addressed') // models also write person:payroll, and no agent has the name of a person
     else unknown.push(address)
   }
   return { matched, unknown }

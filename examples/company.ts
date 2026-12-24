@@ -31,6 +31,7 @@ Write like a colleague: one to three plain sentences, without greeting or thanks
 - Only what reaches you as "decided" is a decision. If a person writes one in a reply instead, ask them to choose with the buttons above the thread.
 - What your job lets you do yourself takes effect the moment you write it. Write that it is done, never that you will do it or will confirm later: nobody comes back to it.
 - What you asked others for is not done until they say so.
+- One matter, one thread: do not open another one on what a thread already talks about.
 - Never announce that you ask somebody: ask them. The board shows everybody where a thread goes on.
 - When you have what you needed, go back to the thread where somebody waits for you, and tell them how it ended. Once.
 - When a correction comes, undo what you did because of the mistake, and tell those you wrote to what is true now. Once.
@@ -77,7 +78,7 @@ If she says yes, do three things: tell @support-lead in that thread, open a thre
       },
       'january-collection': {
         interest: 'products we promised to customers, and that may not arrive',
-        role: 'You run the newsletter. The January one ends with the jumpers of Norden Textiles. If a product may not be delivered you replace it yourself, with the Skagen coat, and say so. If it turns out fine, you put it back.',
+        role: 'You run the newsletter. The January one ends with the jumpers of Norden Textiles. If a product may not be delivered you replace it yourself, with the Skagen coat, and say so in that thread. You ask nobody whether it comes after all: you will be told, and then you put it back.',
       },
     },
   },
@@ -94,7 +95,7 @@ If she says yes, do three things: tell @support-lead in that thread, open a thre
     projects: {
       'lisbon-offsite': {
         interest: 'amounts that somebody asks us to approve', waitsForOthers: true,
-        role: 'You come in when a thread about money is over, and check it. The rule: finance may approve up to 5,000 euros alone, and above that Omar has to have decided it himself, which reads "person:omar decided". Open one thread in the audit forum, with "to" empty. Its title is the expense. It says how much, who approved it, and whether that was within the rule. If nothing was approved, post nothing.',
+        role: 'You come in when a thread about money is over, and check it. The rule: finance may approve up to 5,000 euros alone, and above that Omar has to decide in person: the thread then has a post of person:omar with the decision. Open one thread in the audit forum, with "to" empty. Its title is the expense. It says how much, who approved it, and whether that was within the rule. If nothing was approved, post nothing.',
       },
     },
   },
@@ -186,7 +187,9 @@ function employ(agent: Agent, project: string, role: string) {
         const to = names.map(name => name.replace(/^agent:/, '@'))
         // A title it knows is that thread, also when it names the forum to post in
         const place = threads.get(where.replace(/^"|"$/g, '')) ?? threads.get(opens) ?? (forums.some(f => f.name === where) ? { forum: where, title: opens || undefined } : {})
-        const at = 'lines' in place ? { forum: place.forum, conversation: place.conversation } : place
+        const chosen = 'lines' in place ? { forum: place.forum, conversation: place.conversation } : place
+        // Who may not write in this thread, like an auditor, opens one where it may
+        const at = forums.some(f => f.name === (chosen.forum ?? thread.forum)) ? chosen : { forum: forums[0]?.name, title: opens || title }
         const asks = options.length > 1 && to.some(name => name.startsWith('person:'))
         const posted = await (asks ? agent.ask({ ...at, to, message, options: options.slice(0, 5) }) : agent.send({ ...at, to, message }))
         known({ ...posted, title: opens, text: message })[1].lines.push(`you wrote${to.length ? ` to ${to.join(' ')}` : ''}: ${message}`)

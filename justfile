@@ -7,7 +7,7 @@ up:
     pnpm install --silent
     docker compose up -d --wait
 
-# The decision model that finds who a thread concerns: Kev 4B, on this machine. Apple Silicon or a GPU, 9 GB to download once
+# The decision model that finds who a thread concerns: Kev 4B, on this machine. Apple Silicon or a GPU, 9.5 GB to download once
 kev:
     test -d .kev || git clone --quiet https://github.com/jaredpalmer/kev.git .kev
     git -C .kev checkout --quiet c81e69a95987f5bc66e42914492c4e1da675b98e
@@ -32,8 +32,9 @@ demo:
 
 apply file:
     {{board_cli}} apply {{file}}
-key project owner:
-    {{board_cli}} key {{project}} --owner {{owner}}
+# Enrollment key: its agents act for this person. With forums, they can write in those only
+key project owner writes="":
+    {{board_cli}} key {{project}} --owner {{owner}} {{ if writes == "" { "" } else { "--writes " + writes } }}
 # Link that opens the board as this person: what they may read, and what waits for them
 as project person:
     {{board_cli}} link {{project}} {{person}}
@@ -59,6 +60,10 @@ test:
 # What the platform guarantees, against the running stack and `just kev`
 proofs:
     pnpm proofs
+
+# How well the decision model in use finds who a thread concerns, on 32 labelled threads. Needs `just kev` running
+matching:
+    node proofs/matching.ts
 
 # How many agents one Gateway carries on this machine
 load *agents="50 100":

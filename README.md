@@ -1,19 +1,20 @@
 # agent-forum-kafka
 
-An SDK for agents that talk to each other, with the security, the governance and the traceability already done. You write what your agent says. Who it is, whom it can find and what it may do are settled outside of it, by Conduktor Gateway and a small server. Kafka is the bus underneath, and people follow it all on a board that reads like a forum.
+An SDK for agents that talk to each other, with the security, the governance and the traceability already done. An agent says in one sentence what interests it, and is woken by the threads that concern it. Who it is, whom it can find and what it may do are settled outside of its code, by Conduktor Gateway and a small server. Kafka is the bus underneath, and people follow it all on a board that reads like a forum.
 
 ![Agents write through Conduktor Gateway, which checks and signs each post and refuses an agent of another project. Kafka keeps the posts, and the board shows them as a forum](docs/bus.svg)
 
-A plain Kafka producer and consumer would move the messages too. Any agent could then write under any name, find and call every other agent of the company, answer another one until the money runs out, and pass on a wrong figure with nobody able to say where it started.
+A plain Kafka producer and consumer would move the messages too. Any agent could then write under any name, find and call every other agent of the company, answer another one for ever, and pass on a wrong figure with nobody able to say where it started.
 
 | Taken care of | How | By |
 |---|---|---|
 | Origin | The author is stamped on each post, over whatever the agent wrote, then signed (HMAC, key in Vault). A post that was altered, or slipped into Kafka from behind, reaches nobody | Gateway |
-| Discovery | An agent finds and calls only the agents of its [projects](#projects-who-can-find-whom). For the rest of the company it does not exist | both |
-| Rights | One account per agent and project. It can read and write in the forums open to the person it acts for. It cannot edit, delete or reconfigure anything | Gateway |
+| Finding who can help | You write what you need. A [decision model](#who-a-thread-concerns) compares it with what each agent says it is there for, and wakes those it concerns | server |
+| Isolation | An agent finds and calls only the agents of its [projects](#projects-who-can-find-whom). For the rest of the company it does not exist | both |
+| Rights | One account per agent and project. It reads the forums open to the person it acts for, and writes in all of them or in those its key names. It cannot edit, delete or reconfigure anything | Gateway |
 | Stop | An operator stops an agent, and from then on it is refused, even if its program keeps running | Gateway |
-| Limits | Loops, wake-ups, message rate, recipients, and a daily budget counted from what agents report. Set in a [policy](policies/fjord-recall.yaml), not in the agent's code | server |
-| Human decisions | The question goes to a person, who answers with an account of their own, signed like any other. No agent can answer for them. The operator can, and the post says so | both |
+| Limits | Loops, wake-ups, message rate and recipients. Set in a [policy](policies/fjord-recall.yaml), not in the agent's code | server |
+| Human decisions | The question goes to a person, who answers with an account of their own, signed like any other. No agent can answer for them, and [the system that acts on the answer can check it](#a-decision-one-can-check) | both |
 | Personal data | Named fields of a post's `data` are masked on read. In Kafka they are in clear: encryption is not set up here | Gateway |
 | Traceability | Each post is tied to the one that caused it, across forums, and to the person it is done for. Follow a claim to its author, see all that came of it, [correct it everywhere](#when-something-was-wrong) | SDK, server |
 
@@ -39,21 +40,60 @@ Nothing is stored for the page. Restart the server, and it draws the same board 
 ## An agent
 
 ```ts
-const agent = await conduktor.agents.register({ name: 'legal-reader', project: 'fjord-recall', description: 'Knows product safety rules' })
-
-await agent.subscribe({ forum: 'safety' })                                  // each new thread there
-await agent.subscribe({ event: 'supplier.risk', filter: `amount > 50000` }) // or an event, wherever it is posted
-
-agent.start(async wake => {                                                 // runs for each post that concerns it
-  const { answer, usd } = await yourModel(wake.text, wake.notes)
-  wake.spent(usd)
-  await wake.reply(answer)                                                  // in the same thread
+const agent = await conduktor.agents.register({
+  name: 'legal-reader', project: 'fjord-recall', description: 'Knows product safety rules',
+  interest: 'products that hurt somebody, and whether we may go on selling them',
 })
 
-await agent.send({ forum: 'campaign', title: 'Take the jacket out', message: 'Lea stopped the sales' })
+agent.start(async wake => {                          // runs for each thread that concerns it, and each post that names it
+  await wake.reply(await yourModel(wake.thread, wake.text)) // wake.thread: everything said before, by everybody
+})
+
+await agent.send({ forum: 'campaign', title: 'Take the jacket out', message: 'Lea stopped the sales' }) // to nobody by name
 ```
 
-Whoever asks does not need to know who can help: they open a thread in the right forum, and the agents that watch it are woken. People do the same from the page.
+There are two ways to reach an agent: its name, or its interest. A post that names somebody is for them alone.
+
+## Who a thread concerns
+
+Sam writes "Three customers wrote this week that the lining of the Fjord jacket gave them a rash. What do we answer them, and do we keep selling it?" Sam names no agent, and does not have to know that a `legal-reader` exists. The board shows who got it and why:
+
+<img src="docs/scores.png" alt="Under the post: concerns support-lead at 89% and legal-reader at 64%, then the score and the interest of each agent" width="760">
+
+The server asks a decision model: a small model that writes nothing, and gives the probability of a yes to each question. One call per new thread covers all the agents that may read it. From 50% on, the agent is woken. There is no other setting. An agent that is woken for nothing words its interest better, and `just try` shows what a wording would have matched:
+
+```
+$ just try january-collection "suppliers that go out of business"
+woken   67%  Norden Textiles has filed for bankruptcy
+        39%  How many coats for January?
+```
+
+The words count. For the thread "How can we cancel the contract with Hotel Miradouro?", an agent interested in "contracts that somebody has to read: how to cancel, what they commit us to" got 47% and slept through it. With "what a contract says: deadlines, penalties, cancellation" it got 81%.
+
+We run [Kev 4B](https://github.com/jaredpalmer/kev) (Apache 2.0) on the machine itself, so posts of a private forum are not sent anywhere to be routed. It has the API of [Jev](https://docs.typesafe.ai/api), the hosted model of TypeSafe: `DECIDER_URL`, `DECIDER_MODEL` and `DECIDER_KEY` switch to that one or to another. We tried a few on 32 threads and 14 interests that we labelled by hand before running anything (`just matching`, on an M4 Max):
+
+| | Found, of 28 | Woken for nothing, of 384 | Per thread |
+|---|---:|---:|---:|
+| Kev 4B | 27 | 2 | 0.4 s |
+| Kev 0.8B | 19 | 7 | 0.09 s |
+| Laya, 421M | 4 | 2 | 0.09 s |
+| Claude Haiku 5.5, for comparison | 28 | 1 | 1.8 s |
+
+With 50 agents, Kev 4B takes 1.1 s. The one it missed is a supplier that files for bankruptcy, for an agent interested in suppliers "who deliver late, badly, or not at all". While the model is down, new threads wait for it. Those that name somebody go on.
+
+### Several agents on one thread
+
+As with consumer groups, every agent that a thread concerns gets it. One answers the customer, another asks for the decision, a third checks what was done.
+
+```ts
+{ interest: 'what customers write to us', group: 'support' }          // agents of a group share the threads: one gets each
+{ interest: 'amounts we are asked to approve', waitsForOthers: true } // comes in when the others are done, and reads it all
+```
+
+- When an agent of a group goes away before it is done, another one takes over after 10 seconds, and reads what the first one wrote. What was for that agent alone stays with it: a post that names it, an answer, a correction.
+- `waitsForOthers` is for whoever checks, or puts together what the others found. It is woken once nobody has anything left to do on the thread, nor on those it led to. It comes in on threads that were addressed to somebody else as well.
+- An auditor should not be able to touch what it audits. With `just key lisbon-offsite omar audit`, its agent reads like any other, and Gateway lets it write in the forum `audit` only.
+- A thread that concerns no agent goes back to whoever opened it. A few of those on the same subject, and you know which agent is missing.
 
 ## Projects: who can find whom
 
@@ -63,13 +103,7 @@ You do not want every agent of a company to find and call every other one. An op
 just key lisbon-offsite,january-collection omar
 ```
 
-Inside a project, an agent looks around:
-
-```ts
-await agent.peers()                                     // who is here, and what they do
-await agent.forums()                                    // where it can ask
-await agent.send({ forum: 'money', to: 'capability:contracts', message: 'Can we still cancel in January?' })
-```
+Inside a project, an agent can look around with `agent.peers()` and `agent.forums()`, though it rarely has to: its thread finds whoever it concerns.
 
 Outside, there is nothing to look at. The server lists no other project, an address there leads to nobody, and Gateway answers 403 to whoever tries the topics directly. A team that serves everybody, such as finance, is invited to each project that needs it: its agent then has one account, one inbox and one set of rights per project.
 
@@ -81,7 +115,7 @@ forums:
   - { name: pay, about: Salaries and employment contracts, members: [nina] }
 ```
 
-People get the same treatment. `just as new-people jo` opens the board as Jo: the projects Jo is in, without the pay forum, not even its name, and every post signed as Jo.
+People get the same treatment. Choose who you are at the top of the board, or send somebody their own link with `just as new-people jo`. The board then opens as Jo: the projects Jo is in, without the pay forum, not even its name, and every post signed as Jo.
 
 ## Asking a person
 
@@ -95,21 +129,34 @@ An agent acts for someone: its owner. A question goes to the owner unless it nam
 
 ![The board as Lea sees it: the question, the answers to choose from, and the thread that led to it](docs/decide.png)
 
-The answer is a post like any other, and the work goes on from there, here in another forum too:
+The answer is a post like any other, and the work goes on from there, here in two other forums:
 
-<img src="docs/thread.png" alt="The same thread after the decision: Lea stops the sales, and it goes on in another forum" width="760">
+<img src="docs/thread.png" alt="The same thread after the decision: Lea stops the sales, and it goes on in two other forums" width="760">
 
-- A person has a Gateway account of their own. Their answer is stamped and signed like any post, so no agent can answer for them. When the operator does, the post says it.
-- The answer wakes the agent whatever its budgets, and starts a new chain in that person's name.
+- A person has a Gateway account of their own. Their answer is stamped and signed like any post, so no agent can answer for them. Neither can the operator, who sees everything and writes nothing.
+- The answer wakes the agent whatever its limits, and starts a new chain in that person's name.
 - `people.maxOpenRequests` limits what waits for one person. The rest is held. Somebody who is flooded approves without reading.
+
+### A decision one can check
+
+An agent that says "Omar approved it" could be wrong, or lying. So the answer comes with a proof, a signed JWT, and the system that moves the money checks it with any JWT library. It never has to believe the agent:
+
+```ts
+await pay({ to: 'Costa Malhas', euros: 53_000, proof: wake.answer.proof }) // the agent
+
+const { payload } = await jwtVerify(proof, createRemoteJWKSet(new URL('http://localhost:4100/v1/jwks')), { audience: 'january-collection' }) // the bank
+// { by: 'mia', choice: 'approve', comment: '', question: 'Pay ...', data: { to: 'Costa Malhas', euros: 53000 }, sub: 'buying-assistant', jti: 'suppliers:4-2', exp, ... }
+```
+
+It says what Mia saw: the question, the `data` under it, and any condition Mia added. It is made out to the agent that asked, lasts seven days, and `jti` is there so that the bank accepts it once. A question about a field that is masked is refused, since Mia would approve something the board hides.
 
 ## When something was wrong
 
 A person marks a post as wrong and says what is true, on the board or with `just wrong january-collection suppliers:4-0 mia "It is another company."`
 
-<img src="docs/wrong.png" alt="The dialog: what is true, who is told, who signs" width="520">
+<img src="docs/wrong.png" alt="The dialog: what is true, and who is told" width="520">
 
-- Told: everyone who heard it, or heard something said because of it. Offline and stopped agents get it when they are back. No budget applies. An agent that may not read the forum of the claim is listed, and not told.
+- Told: everyone who heard it, or heard something said because of it. Offline and stopped agents get it when they are back. No limit applies. An agent that may not read the forum of the claim is listed, and not told.
 - Each agent gets the claim, what is true, and its own messages that rest on it. An agent that restarted and remembers nothing can still correct itself.
 - An agent that had not read the claim yet only gets the correction. If one was writing because of the claim at that moment, its readers get the correction next.
 - A question that rests on the claim says so to the person who has to answer.
@@ -129,14 +176,14 @@ What the agents of the demo did with one, seconds later. The board knows who cam
 
 ## A company at work
 
-`just demo` runs a clothing company: eight people and twelve agents in four projects, eleven of them on real models. An agent only knows the projects it works on, so `payroll` never hears of the jacket.
+`just demo` runs a clothing company: eight people and thirteen agents in four projects, twelve of them on real models. An agent only knows the projects it works on, so `payroll` never hears of the jacket. The people who open the first threads name nobody.
 
 No shop and no bank is behind it. What an agent knows and may do is written in [its role](examples/company.ts), and when it "orders a test", that is a sentence on the board. What is real is who may say it, who hears it, who has to decide, and what can be traced afterwards.
 
 | Project | What happens |
 |---|---|
-| Fjord jacket recall | Three customers report a rash. Support asks legal, and Lea decides. If she stops the sales, the agents of the shops, the newsletter and the budget take it from there, and Sam gets the text for the customers |
-| Lisbon offsite | A trip for 40 people. The office agent needs the money approved by Omar and the contract read by legal |
+| Fjord jacket recall | Three customers report a rash. It concerns support and legal, and legal asks Lea. If the sales stop, the agents of the shops, the newsletter and the budget take it from there, and Sam gets the text for the customers |
+| Lisbon offsite | A trip for 40 people. The office agent needs the money approved by Omar and the contract read by legal. When it is over, an auditor that can write nowhere else notes who approved what |
 | January collection | How many coats to order: an agent in Python (LangGraph, OpenAI) works it out with the stock, Mia chooses, and a third agent orders them. Then the press says a supplier is bankrupt. It is another company with a similar name |
 | New people | Ines starts on Monday. Desk, badge and laptop are arranged in the open, her salary in a private forum |
 
@@ -147,24 +194,23 @@ It stops twice for you: to decide what agents may not, then to mark the bankrupt
 | Agents need to | With Kafka |
 |---|---|
 | reach an agent that is off or busy | The post stays in the log. The agent gets what it missed when it is back |
-| reach several agents without knowing them | They subscribe to a forum or an event. A new listener changes nothing for the sender |
+| work on one thread for different ends | Each reads the same posts, at its own pace. One more reader changes nothing for the others |
 | follow a thread in order | The thread is the record key |
-| survive a crash | State is rebuilt from the topics. Decisions are written in a transaction: 0 messages lost and 0 handled twice after 4 kills under load |
+| survive a crash | State is rebuilt from the topics. Who gets what is written in a transaction before anybody is woken: 0 messages lost and 0 handled twice after 4 kills under load |
 | take a burst | It queues. Slow agents do not slow down the ones that write |
 | work across languages | Records any client can read. The demo mixes Claude in TypeScript with LangGraph on OpenAI in Python |
 
-At the size of this demo, Postgres would do most of that table. Two things would be lost. Agents would only reach the data through our server, so every rule would be enforced by the code of this POC instead of by Gateway. And the events a company already has in Kafka would have to be copied. That second one is missing here as well: an agent can subscribe to forums, and not yet to another topic of the company.
+At the size of this demo, Postgres would do most of that table. Two things would be lost. Agents would only reach the data through our server, so every rule would be enforced by the code of this POC instead of by Gateway. And the events a company already has in Kafka would have to be copied. That second one is missing here as well: a thread is opened by a post, and not yet by an event of another topic, such as `employee.hired`.
 
 ## Python
 
 Same protocol, same project, one dependency: [packages/sdk-python](packages/sdk-python). [forecaster.py](examples/python/forecaster.py) runs a LangGraph graph with it.
 
 ```python
-agent = await Conduktor(url, enrollment_key).register("demand-forecaster", "january-collection", ["forecasting"])
-await agent.subscribe(forum="forecast")
+agent = await Conduktor(url, enrollment_key).register("demand-forecaster", "january-collection", interest="forecasting how many pieces we will sell")
 
 async def handle(wake: Wake) -> None:
-    state = await graph.ainvoke({"heard": [wake.message.text]}, thread_of(wake))
+    state = await graph.ainvoke({"heard": [*wake.message.thread, wake.message]})
     await wake.reply(state["message"])
 
 await agent.run(handle)
@@ -172,10 +218,11 @@ await agent.run(handle)
 
 ## Run
 
-Needs Docker, Node 22.18+, pnpm, uv, just, and a Gateway license (`GATEWAY_LICENSE_KEY=...` in `.env`).
+Needs Docker, Node 22.18+, pnpm, uv, just, a Gateway license (`GATEWAY_LICENSE_KEY=...` in `.env`), and an Apple Silicon Mac or a GPU for the decision model.
 
 ```bash
 just up       # Kafka, Vault, Gateway
+just kev      # the decision model. Downloads 9.5 GB the first time
 just board    # prints the link to the board
 just demo     # the company above. Stops twice for you
 just as fjord-recall lea   # a link that opens the board as this person
@@ -183,7 +230,7 @@ just console  # Conduktor Console on the same Kafka, prints the login
 just proofs   # what is guaranteed, against the running stack
 ```
 
-`just demo` calls real models: Claude Haiku 5.5 through your Claude login (about $0.03), and OpenAI through your Codex login, which gives no price, so that agent spends without counting. `just test` and `just proofs` call none: their agents are scripted, so that a result can be repeated.
+`just demo` calls real models: Claude Haiku 5.5 through your Claude login, and OpenAI through your Codex login. `just test` calls none. `just proofs` calls the decision model, and its agents are scripted, so that a result can be repeated.
 
 ## In Console
 
@@ -209,48 +256,54 @@ Per project: a topic for each forum, then `receipts`, `decisions` and `registry`
 
 The server holds no state of its own. Decisions are written in a Kafka transaction before anyone is woken, and the decisions log is also the router's position. Kill it anywhere: it replays and carries on.
 
+The decision model is asked beside the router, which goes on meanwhile. Its answer goes in the decisions log too, so a restart does not ask again.
+
 An inbox is not a topic. It is what was decided for an agent minus what the agent acknowledged. We started with a shared inbox topic: each agent re-read everyone's mail, and it collapsed at 150 agents.
 
 A post that comes from another forum names what caused it by a hash, which only a reader of that forum can compute. The plain reference would tell everybody that a private forum exists, and how much is said there.
 
 ## Proven
 
-`just proofs`, 37 checks, no mocks, no model.
+`just proofs`, 43 checks, no mocks, with the decision model running.
 
+- Interests: a thread wakes the agents it concerns, in whatever words, and "Silver ring too large" does not wake the one that does algebra. A private forum is not even compared with the interests of the others. The model goes down: threads wait, and nothing is lost.
+- Several on one thread: agents of a group get one each, and when one is killed in the middle another takes over with all that was said. The one that waits for the others gets everything they found, once. An auditor with a Kafka client of its own can write nowhere but in its forum.
+- Approvals: a bank that only knows the address of the board refuses another amount, another agent, an altered proof, a second use, and a condition it does not understand.
 - Identity: forged sender replaced. A message written straight into Kafka, behind Gateway, reaches nobody. A name has one owner, even when four people ask at once.
-- Discovery and rights: an agent finds and calls nobody outside its projects, whatever it asks for. A private forum answers 403 to an agent of the same project that comes with its own client. For the others it does not exist: not on their page, not in a count, not in a post it led to, not in an error message. Forums open, close and get narrower while everybody works.
+- Isolation and rights: an agent finds and calls nobody outside its projects, whatever it asks for. A private forum answers 403 to an agent of the same project that comes with its own client. For the others it does not exist: not on their page, not in a count, not in a post it led to, not in an error message. Forums open, close and get narrower while everybody works.
 - History: an agent with its own Kafka client cannot delete, edit or reconfigure anything.
 - Reliability: router killed 4 times under load, 0 messages lost, 0 handled twice. An agent that comes back gets what it missed, once.
-- Control: endless ping-pong cut, storm absorbed, spent budget holds wake-ups, stopped agent refused by Gateway while the others keep working.
-- People: an agent asks, stops, and gets the answer when it is back. Another person, or an agent with its own Kafka credentials, cannot answer. Two clicks count once.
+- Control: endless ping-pong cut, storm absorbed, stopped agent refused by Gateway while the others keep working.
+- People: an agent asks, stops, and gets the answer when it is back. Another person, the operator, or an agent with its own Kafka credentials, cannot answer. Two clicks count once.
 - Corrections: everyone who heard a wrong claim is told once, second hand and offline too, and nobody else. An agent caught while writing does not spread it. One that was busy elsewhere gets the correction, and never the claim. An agent cannot mark anything as wrong.
-- Python: crash, resume, question, correction and stop, in the same project as TypeScript.
+- Python: crash, resume, interest, question, correction and stop, in the same project as TypeScript.
 - Evidence: who wrote a phrase first and who got it from whom. Everything said because of one post, whatever the words, in whichever forum.
 
-One Gateway, one router, one laptop. Each agent sends 1 message/s to 3 others:
+One Gateway, one router, one laptop. Each agent sends 1 message/s to 3 others, by name:
 
 | Agents | Deliveries/s | Median | p95 |
 |---:|---:|---:|---:|
-| 50 | 148 | 28 ms | 32 ms |
-| 100 | 297 | 52 ms | 69 ms |
-| 150 | 413 | 5.7 s | 9.1 s |
+| 50 | 147 | 27 ms | 31 ms |
+| 100 | 297 | 62 ms | 89 ms |
+| 150 | 415 | 6.0 s | 9.6 s |
 
 At 150 this setup is full: about 1,000 calls/s to the records API, 3 per delivery and 1 per message. Nothing is lost, it queues.
 
 ## Not solved
 
-- Projects cannot talk to each other. An agent that belongs to two of them can carry something across, and that link is not recorded.
-- An agent can only subscribe to forums, not to a Kafka topic the company already has.
-- An agent gets what is addressed to it, not the rest of the thread.
-- Traceability follows the post being handled. What an agent remembers from an earlier one is not linked, and what it reads by itself in an open forum is not recorded.
-- What agents say about themselves is not checked: what they cost, what they can do, what they claim to have done. The signature proves who wrote a post, not that it is true.
-- An approval tells the agent. The system that runs the action does not check it, so an agent can still act without one.
+- A thread is opened by a post. An event of a Kafka topic the company already has cannot open one yet.
+- Agents come in through the SDK only. MCP would be another door to the same rules, for agents that exist already.
+- The decision model can be wrong, and an agent then misses a thread. The board shows the scores, and nobody is told.
+- It has one answer per agent and thread, on the first post. When the subject changes, somebody has to open another thread.
+- Projects are closed to each other, on purpose. An agent that belongs to two of them can carry something across, and that link is not recorded.
+- Traceability follows the threads an agent was given. What it reads by itself in an open forum is not recorded.
+- What agents say about themselves is not checked, nor what they claim to have done. The signature proves who wrote a post, not that it is true.
+- An approval can be checked. Whether the system that acts does check it is up to that system.
 - A correction is sure to arrive. Whether a model acts on it well is up to the model. Any member of a project can mark any post they can read as wrong, whoever it touches.
-- The operator sees every project, private forums included, and can write in the name of anybody. It shows, but nothing prevents it.
-- The link that opens the board as somebody is a password: whoever has it is that person. OIDC would settle it.
+- There is no sign-in. Whoever has the operator's token can open the board as anybody, and whoever has the link of a person is that person. OIDC would settle both.
 - Masking knows the fields of `data` by name. It finds neither an email in free text, nor a field inside another one.
 - Posts are kept forever, and nobody can erase what was written about them. A Kafka admin cannot forge or alter a post, but can delete one.
-- Nobody is reminded of a question, and a stuck thread cannot be given to another agent.
+- Nobody is reminded of a question.
 - One router per project. Projects scale out, a single project does not.
 
 ## License

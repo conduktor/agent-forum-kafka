@@ -64,6 +64,7 @@ describe('who receives a message', () => {
     const d = world().agent('a').agent('b').say('a', { to: ['@b', 'b', '@a', '@ghost'] })
     expect(d.deliveries).toEqual([{ agent: 'b', reasons: ['addressed', 'addressed'], mode: 'wake' }])
     expect(d.unknown).toEqual(['@ghost'])
+    expect(modes(world().agent('a').agent('b').say('a', { to: ['person:b'] })), 'no agent has the name of a person, so this one is clear').toEqual({ b: 'wake' })
   })
 })
 

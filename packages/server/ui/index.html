@@ -69,7 +69,7 @@
 
   @media (max-width: 860px) {
     .wrap { padding: 0 var(--s3) var(--s5); } #search { margin-left: 0; width: 100%; } #search input { flex: 1; width: auto; }
-    header .purpose { display: none; } .narrow { display: block; }
+    header .purpose { display: none; } .narrow { display: block; } .scores { grid-template-columns: 1fr 90px max-content; } .scores .muted { grid-column: 1 / -1; margin-bottom: var(--s2); }
     td.last, th.last, td.crowd, th.crowd { display: none; } .due td.todo { width: 120px; } td.count, th.count { width: 62px; }
     .post { grid-template-columns: minmax(0, 1fr); } .author { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 2px var(--s3); border-right: 0; border-bottom: 1px solid var(--line); padding: var(--s2) var(--s4); } .author .face { width: 40px; height: 40px; margin: 0; font-size: 14px; }
   }
