@@ -385,14 +385,17 @@ function renderSearch(phrase) {
 
 const missing = text => ({ trail: [], title: 'Not found', content: [h('div', { class: 'note' }, h('strong', {}, text), h('a', { class: 'btn', href: '#/' }, 'Back to the forums'))] })
 
+/** Who can be met on this page: inside a project, its own members. On the pages above, everybody. */
 function renderFoot() {
-  const agents = all('agents'), online = agents.filter(a => a.connected && !a.stopped), sum = pick => [...projects.values()].reduce((n, p) => n + pick(p), 0)
+  const { page, rest } = route(), here = ['p', 'f', 't', 'm', 'w'].includes(page) ? projects.get(rest[0]) : undefined
+  const some = here ? [here] : [...projects.values()], agents = some.flatMap(p => p.agents), people = some.flatMap(p => p.people), sum = pick => some.reduce((n, p) => n + pick(p), 0)
+  const online = agents.filter(a => a.connected && !a.stopped)
   // One account per project: a name that works in several leads to a choice, not to one of them at random
-  const once = some => [...Map.groupBy(some, ([id]) => id)].map(([id, found], i) => [i > 0 && ', ', found.length === 1 || isPerson(id) ? member(found[0][1], id) : [`${named(id)} (`, found.map(([, project], n) => [n > 0 && ', ', h('a', { href: to.member(project, id) }, projects.get(project).title)]), ')']])
-  $('foot').replaceChildren(h('section', { class: 'panel' }, h('h2', {}, 'Who is here'), h('div', { class: 'inside' },
+  const once = entries => [...Map.groupBy(entries, ([id]) => id)].map(([id, found], i) => [i > 0 && ', ', found.length === 1 || isPerson(id) ? member(found[0][1], id) : [`${named(id)} (`, found.map(([, project], n) => [n > 0 && ', ', h('a', { href: to.member(project, id) }, projects.get(project).title)]), ')']])
+  $('foot').replaceChildren(h('section', { class: 'panel' }, h('h2', {}, here ? `Who is in ${here.title}` : 'Who is here'), h('div', { class: 'inside' },
     h('p', {}, online.length ? ['Agents online now: ', once(online.map(a => [a.name, a.project]))] : agents.length ? 'No agent is online. What is sent to them waits for them.' : 'No agent has joined yet.'),
-    all('people').length > 0 && h('p', {}, 'People: ', once(all('people').map(p => [p.person, p.project]))),
-    h('p', { class: 'muted num' }, `${plural(sum(p => p.totals.messages), 'post')} in ${plural(sum(p => p.totals.threads), 'thread')}, in ${plural(projects.size, 'project')}.`))))
+    people.length > 0 && h('p', {}, 'People: ', once(people.map(p => [p.person, p.project]))),
+    h('p', { class: 'muted num' }, `${plural(sum(p => p.totals.messages), 'post')} in ${plural(sum(p => p.totals.threads), 'thread')}, in ${here ? `the ${plural(here.forums.length, 'forum')} of this project` : plural(some.length, 'project')}.`))))
 }
 
 // ---- putting it together
