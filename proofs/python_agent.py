@@ -23,7 +23,7 @@ async def main(url: str, key: str, project: str, name: str, interest: str) -> No
             case ["fail", _]:
                 raise ValueError("did not work")
             case ["buy", amount]:
-                await agent.request("till", float(amount), "To buy it.")
+                await agent.request("till", "spend", "To buy it.", wants=float(amount))
             case ["split", names]:
                 for name in names.split():
                     await agent.task(name, f"buy:{len(name)}", to="@snail")

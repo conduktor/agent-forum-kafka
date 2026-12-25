@@ -1,7 +1,9 @@
-import type { DeskOffice } from './desks.ts'
-import { isPerson } from './people.ts'
-import { mayUse, titleOf } from './policy.ts'
-import { sizeOf } from './register.ts'
+import type { RoleOffice } from './office.ts'
+import { isPerson, nameOf } from './people.ts'
+import type { Role } from './policy.ts'
+import { accountableOf, chainOf, counterOf, mayUse, servesIn, titleOf } from './policy.ts'
+import type { Entry } from './register.ts'
+import { isPending, isTaken, sizeOf } from './register.ts'
 import type { Project } from './project.ts'
 import type { Message } from './state.ts'
 import { decisionsIn, viewOf } from './trace.ts'
@@ -26,7 +28,7 @@ export function snapshot(project: Project, person?: string) {
   const mayKnow = (ref: string, agent: string) => !view || (seesPost(ref) && view.got(ref, agent))
   const decisions = decisionsIn(state, view)
   const forums = policy.forums.filter(f => sees(f.name))
-  // A guest is only there for the desk they own: who works on the project is not for them, nor what it is about
+  // A guest is only there for the roles they hold: who works on the project is not for them, nor what it is about
   const isGuest = person !== undefined && state.people.get(person)?.guest
   const threads = threadsOf(state, policy, agent => connected.has(agent), view).filter(t => forums.some(f => f.name === t.forum))
   // The last posts, and those of the threads where somebody has to decide, however old
@@ -81,28 +83,63 @@ export function snapshot(project: Project, person?: string) {
       person, name, guest, waiting: openRequests(state, person).filter(r => mayUse(policy, state.decisions.get(r.ref)!.forum, memberOf(state, person)) && seesPost(r.ref)).length, answered: [...state.requests.values()].filter(r => r.answer?.by === person && seesPost(r.ref)).length,
       posts: written.get(person)?.length ?? 0,
     })),
-    threads: threads.filter((t, i) => i < THREADS || t.status === 'person').map(t => ({ ...t, restsOn: shown(t.restsOn) })),
+    threads: threads.filter((t, i) => i < THREADS || t.status === 'person').map(t => ({
+      ...t, restsOn: shown(t.restsOn),
+      // Who decides has to see what led to it, also when they may not read the thread it came from
+      ...(t.entry ? { terms: project.termsOf(t.entry), context: t.origin ? undefined : project.contextOf(t.entry) } : {}),
+    })),
     messages,
   }
 }
 
+/** What people decided when this was asked before, the last one first: its agent goes by that, and so does whoever holds the role next. */
+export const precedentsOf = (projects: Project[], { name }: Role, last = 10) => projects.flatMap(({ state }) => [...state.entries.values()].filter(e => e.role === name && !isPending(e) && e.by && isPerson(e.by)).map(e => {
+  const settled = e.gift ?? state.threads.get(e.thread)?.findLast(ref => { const d = state.decisions.get(ref)!; return d.sender === e.by && d.entry?.status === 'refused' })
+  return { matter: e.matter, wants: e.wants, status: e.status, what: e.what, choice: e.choice, by: nameOf(e.by!), at: e.since, asked: state.messages.get(e.ref)?.text ?? '', said: (settled && state.messages.get(settled)?.text) ?? '' }
+})).sort((a, b) => b.at - a.at).slice(0, last)
+
 /**
- * The desks that serve somebody's projects, and who has what. Of a project they are not in, only that it has it: a desk is
- * shared, and what the others are up to is not. Without `person`, the operator looks.
+ * The roles that somebody can ask, and what became of what was asked. Of a project they are not in, only that it has
+ * something: a role is shared, and what the others are up to is not. How it decides, and who changed that, is for those who hold
+ * it or a role above. Without `person`, the operator looks.
  */
-export function deskViews(desks: DeskOffice, projects: Project[], person?: string) {
-  return desks.list().flatMap(desk => {
-    const serves = desk.serves.filter(name => person === undefined || projects.some(p => p.name === name && mayUse(p.policy, desk.name, memberOf(p.state, person))))
-    if (serves.length === 0) return []
+export function roleViews({ roles, shown: register, changes }: RoleOffice, projects: Project[], person?: string) {
+  const now = Date.now()
+  return [...roles.values()].flatMap(role => {
+    const { name, agent, decides } = role, chain = chainOf(roles, name)
+    const serves = projects.filter(p => servesIn(roles, role, p.name) && (person === undefined || mayUse(p.policy, counterOf(name), memberOf(p.state, person)))).map(p => p.name)
+    const isYours = person === undefined || chain.some(r => r.person === nameOf(person))
+    if (serves.length === 0 && !isYours) return []
+    const entries = register.entries(name), accounts = projects.flatMap(p => p.state.agents.get(agent) ?? [])
     return [{
-      ...desk, title: titleOf(desk), serves,
-      left: desks.register.left(desk),
-      /** Of what is not left: how much waits for its owner to say yes. */
-      aside: desks.register.entries(desk.name).filter(e => e.status === 'asked').reduce((n, e) => n + sizeOf(e.what!), 0),
-      /** How many wait, over all projects. */
-      line: desks.register.entries(desk.name).filter(e => e.status === 'line').length,
-      entries: desks.register.entries(desk.name).map(({ desk: _, project, ref, from, thread: __, ...entry }) => (serves.includes(project) ? { ...entry, project, ref, from } : { what: entry.what, status: entry.status, at: entry.at, since: entry.since }))
-        .filter(e => 'project' in e || e.status === 'held' || e.status === 'asked'),
+      name, title: titleOf(role), about: role.about, agent, person: role.person, above: role.above, audit: role.audit, serves,
+      /** Who answers for what its agent does. */
+      answers: accountableOf(roles, name),
+      isThere: projects.some(p => p.connected.has(agent)), hasJoined: accounts.length > 0, stopped: accounts.length > 0 && accounts.every(a => a.stopped),
+      decides: Object.entries(decides).map(([matter, rules]) => {
+        const some = entries.filter(e => e.matter === matter), left = register.left(role, matter, now)
+        // Without an end to it, nothing of what others ask shows in what is left, and so it must not show here
+        if (!isYours && left === undefined) return { matter, ...rules, aside: 0, line: 0 }
+        return {
+          matter, ...rules, left,
+          /** All that was given of it, in this period where there is one. */
+          given: rules.unit ? register.given(role, matter, now) : undefined,
+          /** Of what is not left: how much waits for somebody to say yes. */
+          aside: some.filter(isPending).reduce((n, e) => n + sizeOf(e.what), 0),
+          /** How many wait for something to come back, over all projects. */
+          line: some.filter(e => e.status === 'line').length,
+        }
+      }),
+      entries: entries.flatMap((e): (Omit<Entry, 'role' | 'turn'> | Pick<Entry, 'matter' | 'what' | 'status' | 'at' | 'since'>)[] => {
+        const { role: _, turn: __, project, ref, from, thread, ...entry } = e
+        if (serves.includes(project)) return [{ ...entry, project, ref, from, thread }]
+        return isTaken(e) && e.what !== undefined && decides[e.matter ?? '']?.holds !== undefined ? [{ matter: e.matter, what: e.what, status: e.status, at: e.at, since: e.since }] : []
+      }),
+      ...(isYours ? {
+        rules: role.rules, changes: changes(name), precedents: precedentsOf(projects, role),
+        /** Who acts for it, also in projects that this person is not in: it is done in their name. */
+        works: projects.flatMap(p => [...p.state.agents.values()].filter(a => a.role === name && !a.guest).map(a => ({ agent: a.name, description: a.description, project: p.name, title: titleOf({ title: p.policy.title, name: p.name }) }))),
+      } : {}),
     }]
   })
 }

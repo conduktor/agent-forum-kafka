@@ -17,7 +17,7 @@ export const ROUTER = 'router'
 export const CONSOLE = 'console'
 export const SENDER_HEADER = 'x-agent'
 export const RECEIVED_HEADER = 'x-received-at'
-export const TOPICS = { receipts: 'receipts', decisions: 'decisions', registry: 'registry', /** Who has what at the desks. Not in a project: in the cluster of the desks. */ register: 'register' } as const
+export const TOPICS = { receipts: 'receipts', decisions: 'decisions', registry: 'registry', /** What was asked of the roles, and who got what. Not in a project: in the cluster of the roles. */ register: 'register' } as const
 const FORUM = 'forum.'
 /** A forum is a topic, a thread is a key in it, a post is a record. */
 export const topicOf = (forum: string) => `${FORUM}${forum}`
@@ -76,23 +76,23 @@ export class GatewayAdmin {
   private apply = (path: string, kind: string, metadata: object, spec: object) =>
     this.call('PUT', path, { apiVersion: 'gateway/v2', kind, metadata, spec })
 
-  private async clusters(kind: 'project' | 'desks'): Promise<string[]> {
+  private async clusters(kind: 'project' | 'roles'): Promise<string[]> {
     const clusters: any[] = await this.call('GET', '/virtual-cluster')
     return clusters.filter(c => c.metadata.labels?.[LABEL] === kind).map(c => c.metadata.name)
   }
   /** The Gateway holds the list of projects, so the server has nothing of its own to remember. */
   projects = () => this.clusters('project')
-  hasDesks = async (cluster: string) => (await this.clusters('desks')).includes(cluster)
+  hasRoles = async (cluster: string) => (await this.clusters('roles')).includes(cluster)
 
   applyAccess = (project: string, access: Access) => this.applyCluster(project, 'project', access)
-  private applyCluster = (name: string, kind: 'project' | 'desks', access: Access) =>
+  private applyCluster = (name: string, kind: 'project' | 'roles', access: Access) =>
     this.apply('/virtual-cluster', 'VirtualCluster', { name, labels: { [LABEL]: kind } }, {
       type: 'Standard', aclEnabled: true, aclMode: 'REST_API', acls: projectAcls(access),
     })
 
-  /** Where the desks keep their register. No agent has an account here, nor any person. */
-  async applyDesks(cluster: string) {
-    await this.applyCluster(cluster, 'desks', { agents: [], stopped: [], people: [] })
+  /** Where the roles keep their register. No agent has an account here, nor any person. */
+  async applyRoles(cluster: string) {
+    await this.applyCluster(cluster, 'roles', { agents: [], stopped: [], people: [] })
     await this.applyStamps(cluster)
   }
 
@@ -173,8 +173,9 @@ export class TopicReader {
     const query = new URLSearchParams({ maxRecords: '500', ...(this.cursor ? { cursor: this.cursor } : { position: 'earliest' }) })
     const read = () => fetch(`${this.url}?${query}`, { headers: { authorization: this.authorization } })
     let response = await read()
-    // 429: the records API is out of memory for new calls. 503: Kafka did not answer in time. Both pass.
-    for (let attempt = 0; attempt < 8 && (response.status === 429 || response.status === 503); attempt++) {
+    // 429: the records API is out of memory for new calls. 503: Kafka did not answer in time. 404: the topic was just created, and
+    // the Gateway does not see it yet. All three pass.
+    for (let attempt = 0; attempt < 8 && [404, 429, 503].includes(response.status); attempt++) {
       await sleep(Math.min(100 * 2 ** attempt, 3000) * (0.5 + Math.random() / 2))
       response = await read()
     }

@@ -18,8 +18,8 @@ export const gatewayConfig: GatewayConfig = {
 /** The decision model: Kev on this machine by default (`just kev`), or anything with the same API. */
 export const deciderConfig: DeciderConfig = { url: env.DECIDER_URL ?? 'http://localhost:8009', model: env.DECIDER_MODEL ?? 'kev-latest', key: env.DECIDER_KEY }
 
-/** The virtual cluster that keeps the register of the desks. */
-export const desksCluster = env.BOARD_DESKS ?? 'desks'
+/** The virtual cluster that keeps the roles and their register. */
+export const rolesCluster = env.BOARD_ROLES ?? 'roles'
 
 export const port = Number(env.BOARD_PORT ?? 4100)
 export const apiConfig: ApiConfig = {

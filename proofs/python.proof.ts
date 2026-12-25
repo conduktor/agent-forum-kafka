@@ -79,9 +79,9 @@ it('it crashes on a message, comes back, asks a person, and is cut off like any 
   await until('the cut', () => last.lines.some(l => l.cut === 403))
 })
 
-it('it splits a goal, buys at a desk, puts the results together and takes back what it said', async () => {
-  const keeper = await b.desk({ name: 'till', keeper: 'till-keeper', owner: 'omar', serves: [b.project], holds: 100, unit: 'euros', alone: 50 })
-  keeper.start(asked => void asked.give(asked.wants!))
+it('it splits a goal, asks a role for money, puts the results together and takes back what it said', async () => {
+  const keeper = await b.role({ name: 'till', agent: 'till-keeper', person: 'omar', decides: { spend: { holds: 100, unit: 'euros', agent: 50 } } })
+  keeper.start(asked => void asked.give(asked.asks!.wants!))
   const [{ lines: lead }, { lines: snail }] = await Promise.all([python('worm'), python('snail')])
   const { ref } = await (await b.agent('mia-bot')).task({ title: 'Two gifts', message: 'split:book flowers', to: '@worm' })
   const thread = await until('the goal to be over', async () => { const t = (await b.snapshot()).threads.find(t => t.task?.ref === ref); return t?.status === 'done' && t })

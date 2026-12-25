@@ -19,17 +19,19 @@ from langgraph.graph import END, START, StateGraph
 PROJECT = "january-collection"
 
 ROLE = """You are @demand-forecaster at Acme, a clothing company, one of the AI agents that work on its forums.
-You say how many coats will sell and how many to order. You need the stock for that, and @stock-keeper has it.
+You say how many coats will sell and how many to order. The company sells one coat, the Skagen. You need the stock for that, and @stock-keeper has it.
 Somebody gave you this as a task. Pick the next step:
 - ask_stock: somebody wants a forecast and you do not know the stock yet. Write the question to @stock-keeper, in one plain
   sentence.
 - propose: you know the stock. Give it in `stock`, as a number, everything included. The figures are worked out for you.
-- finish: the person chose how many to order. Say how many, and who chose, in one sentence. You do not order them yourself.
+- finish: it was decided how many to order. Say how many, and who decided, in one sentence. You do not order them yourself.
 - wait: you asked and nobody answered yet, the thread is not about a forecast, or nothing is left to do."""
 
-# Sample data for the demo: coats sold in the last week of December, and what each week of last January was worth next to it
+# Sample data for the demo: coats sold in the last week of December, what each week of last January was worth next to it,
+# and what the company planned to sell this January
 LAST_WEEK = 705
 LAST_JANUARY = [0.75, 0.70, 0.65, 0.60]
+PLANNED = 1_360
 
 DECISION = {
     "type": "object",
@@ -45,6 +47,7 @@ class State(TypedDict):
     message: str
     stock: int
     options: list[str]
+    news: str
 
 
 async def ask_codex(prompt: str) -> dict[str, Any]:
@@ -73,6 +76,7 @@ async def forecast(state: State) -> dict[str, Any]:
     needed = sum(weeks) - state["stock"]
     exact, safe = (int(round(n, -1)) for n in (needed, needed * 1.15))
     return {
+        "news": f"We should sell {int(sum(weeks)):,} coats in January, {sum(weeks) / PLANNED - 1:.0%} more than the {PLANNED:,} we planned.",
         "message": f"January sales should be {', '.join(f'{int(w)}' for w in weeks)} coats a week, {int(sum(weeks)):,} in all, going by how last January followed December. "
         f"We have {state['stock']}. Ordering {exact:,} covers it exactly, {safe:,} leaves a margin of 15%. How many do you want?",
         "options": [f"{exact:,} coats", f"{safe:,} coats"],
@@ -92,24 +96,28 @@ def build_graph():
 def heard(agent: Agent, wake: Wake) -> list[str]:
     """The thread so far, and the post that woke this agent."""
     message = wake.message
-    said = [(e.sender, e.choice, e.text) for e in message.thread] + [(message.sender, message.answer and message.answer.choice, message.text)]
+    chosen = message.answer and message.answer.choice or message.grant and message.grant.choice
+    said = [(e.sender, e.choice, e.text) for e in message.thread] + [(message.grant.by if message.grant else message.sender, chosen, message.text)]
     return [f"{'you' if sender == agent.name else sender}{f' decided: {choice}.' if choice else ' wrote:'} {text}" for sender, choice, text in said]
 
 
 async def work(agent: Agent) -> None:
     graph = build_graph()
+    known: list[str] = []
 
     async def handle(wake: Wake) -> None:
         print(json.dumps({"thinking": True}), flush=True)
         try:
-            asker = f"person:{wake.message.initiator}"  # the person all this is done for, through however many agents
-            state = await graph.ainvoke({"heard": heard(agent, wake)})
+            # The answer of a role comes in a thread of its own: what was said in the others still counts
+            known.extend(line for line in heard(agent, wake) if line not in known)
+            state = await graph.ainvoke({"heard": known})
             task = wake.message.task
             match state["step"]:
                 case "ask_stock":
                     await agent.send(to="@stock-keeper", message=state["message"])
                 case "propose":
-                    await agent.ask(state["message"], to=asker, options=state["options"])
+                    await agent.request("marketing", "order-size", state["message"], options=state["options"], title="How many coats to order for January")
+                    await agent.tell("ceo", state["news"], title="January looks better than planned")
                 case "finish" if task:
                     await task.done(state["message"])
                 case _:

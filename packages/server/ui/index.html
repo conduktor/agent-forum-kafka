@@ -21,7 +21,7 @@
   /* A classic board: a bar per category, a line per forum or thread */
   .panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; } .panel + .panel, .tools + .panel, .panel + .tools, .note + .panel, .panel + .note { margin-top: var(--s4); }
   .panel > h2, .panel > .title { display: flex; gap: var(--s3); align-items: center; padding: 9px var(--s4); background: linear-gradient(var(--bar-top), var(--bar)); color: var(--on-bar); font-size: var(--body); font-weight: 700; } .title h2 { font-size: var(--title); flex: 1; overflow-wrap: anywhere; } .title .btn { min-height: 34px; }
-  .panel.due > h2 { background: var(--person); } .due td { padding-top: 6px; padding-bottom: 6px; } .due td p { display: inline; margin-right: var(--s3); } .due .name { display: block; } .due .btn { min-height: 36px; }
+  .panel.due > h2 { background: var(--person); } .due td { padding-top: 6px; padding-bottom: 6px; } .due td p { display: inline; margin-right: var(--s3); } .due .name { display: block; } .due td p.why { display: block; color: var(--ink); max-width: 90ch; } .due .btn { min-height: 36px; }
   table { width: 100%; border-collapse: collapse; } th { text-align: left; font-size: var(--small); color: var(--muted); background: var(--column); padding: 5px var(--s3); border-bottom: 1px solid var(--line); }
   td { padding: 10px var(--s3); border-top: 1px solid var(--hair); vertical-align: middle; } tr:first-child td { border-top: 0; } tbody tr:nth-child(even) td { background: var(--stripe); }
   td.count, th.count { text-align: center; width: 84px; } td.icon { width: 54px; padding-right: 0; } td.last, th.last { width: 270px; font-size: var(--small); }
@@ -52,7 +52,7 @@
   .post.wrong .said > p:not(.muted) { color: var(--muted); text-decoration: line-through; text-decoration-color: var(--bad); }
   .post.human .author { background: var(--person-soft); }
   .signature { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); align-items: center; margin: 0 var(--s4); padding: 8px 0; border-top: 1px dashed var(--line); font-size: var(--small); color: var(--muted); } .signature .acts { margin-left: auto; display: flex; align-items: center; gap: var(--s4); } .signature .acts a { padding: 4px 0; } .signature .state { font-weight: 400; } .signature details { flex: 1 1 320px; } summary { cursor: pointer; padding: 4px 0; } summary .state { display: inline-flex; vertical-align: middle; } .signature ul { margin: var(--s1) 0; padding-left: 18px; }
-  .decide { display: flex; flex-wrap: wrap; gap: var(--s2); margin: var(--s3) 0 var(--s2); } .decide input { flex: 1 1 260px; } .note .decide .btn { margin-top: 0; } .callable + .callable { margin-top: var(--s1); } .purpose.narrow { margin-bottom: var(--s3); } .callable { display: flex; flex-wrap: wrap; gap: 0 var(--s3); align-items: baseline; } .locked { margin-bottom: var(--s3); } .narrow { display: none; }
+  .decide { display: flex; flex-wrap: wrap; gap: var(--s2); margin: var(--s3) 0 var(--s2); } .decide input { flex: 1 1 260px; } .decide input.figure { flex: 0 0 120px; } .decide .unit { align-self: center; } .note .decide .btn { margin-top: 0; } .callable + .callable { margin-top: var(--s1); } .purpose.narrow { margin-bottom: var(--s3); } .callable { display: flex; flex-wrap: wrap; gap: 0 var(--s3); align-items: baseline; } .locked { margin-bottom: var(--s3); } .narrow { display: none; }
   .link { border: 0; background: none; padding: 4px 0; color: var(--accent); font-size: var(--small); } .link:hover { text-decoration: underline; } .link.danger:hover { color: var(--bad); }
   .target { animation: here 1.6s ease-out; } @keyframes here { from { background: var(--accent-soft); } }
 
@@ -65,14 +65,20 @@
   #foot { margin-top: var(--s4); } #foot .inside { font-size: var(--small); } #foot a { white-space: nowrap; }
 
   dialog { border: 1px solid var(--line); border-radius: var(--radius); padding: 0; width: min(620px, calc(100vw - 32px)); color: var(--ink); } dialog::backdrop { background: rgb(15 35 30 / .45); }
-  dialog h2 { padding: 10px var(--s4); background: linear-gradient(var(--bar-top), var(--bar)); color: var(--on-bar); } dialog .inside label { display: block; margin: var(--s3) 0 var(--s1); font-weight: 700; } dialog input:not([type=checkbox]), dialog select { width: 100%; }
+  dialog h2 { padding: 10px var(--s4); background: linear-gradient(var(--bar-top), var(--bar)); color: var(--on-bar); } dialog .inside label { display: block; margin: var(--s3) 0 var(--s1); font-weight: 700; } dialog input:not([type=checkbox]):not([type=radio]), dialog select { width: 100%; }
   dialog h3 { font-size: var(--body); margin: var(--s4) 0 var(--s1); } dialog ul { margin: 0; padding-left: 18px; }
   dialog .quote { padding: var(--s3); border: 1px solid var(--line); border-radius: 3px; background: var(--stripe); max-height: 130px; overflow: auto; overflow-wrap: anywhere; } .quote strong { display: block; }
   dialog .inside label.tick { display: grid; grid-template-columns: 24px 1fr; gap: var(--s2); align-items: start; margin: 0; padding: var(--s2) 0; font-weight: 400; } .tick input { width: 20px; height: 20px; margin: 1px 0 0; accent-color: var(--accent); }
   dialog .actions { display: flex; justify-content: flex-end; gap: var(--s2); margin: var(--s4) 0 calc(-1 * var(--s4)); padding: var(--s3) 0; position: sticky; bottom: 0; background: var(--surface); }
   pre { background: var(--stripe); border: 1px solid var(--line); border-radius: 3px; padding: var(--s3); overflow-x: auto; margin: var(--s2) 0 0; }
 
-  /* How far a goal is, and what is left at a desk */
+  /* A request, where it was asked */
+  .asked { margin: 0; padding: var(--s3) var(--s4) var(--s3) calc(176px + var(--s4)); border-top: 1px solid var(--hair); background: var(--stripe); overflow-wrap: anywhere; } .asked::before { content: ""; } .asked .name { font-weight: 700; } .asked .state { margin: 3px var(--s3) 0 0; } .asked p { font-size: 12px; margin-top: 2px; max-width: 90ch; } .asked .btn { margin-top: var(--s2); } .asked.person { background: var(--person-soft); }
+  .words { font-size: 14px; color: var(--ink); background: var(--surface); margin: var(--s3) 0; white-space: pre-line; max-width: 74ch; } .words b { font-size: 12px; color: var(--person); }
+  .chain { list-style: none; margin: 0; padding: var(--s3) var(--s4); display: flex; flex-wrap: wrap; gap: var(--s3) var(--s5); } .chain li { display: flex; gap: var(--s3); align-items: center; } .chain li + li::before { content: "\203A"; color: var(--muted); font-size: 20px; margin-left: calc(-1 * var(--s2)); } .face.empty { border-style: dashed; } .about.last { border-top: 1px solid var(--line); border-bottom: 0; }
+  .roles .depth1 { padding-left: 32px; } .roles .depth2 { padding-left: 56px; } .roles .depth3 { padding-left: 80px; } .rules { white-space: pre-line; max-width: 80ch; } .inside h3 { font-size: var(--body); } #changeWhat { margin: var(--s3) 0; } dialog #changeWhat input[type=radio] { width: 20px; } dialog #changeWhat input[type=number], dialog #changeName { width: 140px; }
+
+  /* How far a goal is, and what is left of something */
   .steps { display: inline-flex; flex-wrap: wrap; gap: 2px var(--s2); align-items: center; font-size: var(--small); font-weight: 400; } .steps > span:first-child { display: inline-flex; gap: 3px; } .steps i { width: 14px; height: 8px; border-radius: 2px; border: 1.5px solid var(--muted); } .steps i.busy { border-color: var(--accent); background: var(--accent-soft); } .steps i.over { border-color: var(--good); background: var(--good); } .steps i.gone { border-style: dashed; }
   .title .steps i.over { border-color: var(--on-bar); background: var(--on-bar); } .title .steps i { border-color: var(--on-bar-soft); background: none; }
   .goals + table { border-top: 1px solid var(--line); } .goals td.crowd { font-size: var(--small); }
@@ -84,6 +90,7 @@
   .intro { margin-top: 0; } .title .btn { font-size: var(--small); }
   @media (max-width: 1240px) { header .purpose { display: none; } }
   @media (max-width: 860px) {
+    .asked { padding-left: var(--s4); } .chain { flex-direction: column; } .chain li + li::before { display: none; }
     .wrap { padding: 0 var(--s3) var(--s5); } #search { margin-left: 0; width: 100%; } #search input { flex: 1; width: auto; }
     #you label + .link { display: none; } .title .crew .face { display: none; } .panel > .title { flex-wrap: wrap; row-gap: 2px; } .title h2 { flex: 1 1 100%; } #trail { padding: var(--s2) 0; min-height: 0; } header .purpose { display: none; } .narrow, .purpose.narrow { display: block; } .scores { grid-template-columns: 1fr 90px max-content; } .scores .muted { grid-column: 1 / -1; margin-bottom: var(--s2); }
     td.last:not(.always), th.last:not(.always), td.crowd, th.crowd { display: none; } td.last.always { width: 130px; } .due tr { display: grid; grid-template-columns: 54px 1fr; } .due td { border-top: 0; } .due td.icon { grid-row: 1 / span 2; } .due td.todo { grid-column: 2; width: auto; text-align: left; padding-top: 0; } .title .crew + .btn { margin-left: 0; } td.count, th.count { width: 62px; }
@@ -131,13 +138,25 @@
     <h2 id="askTitle"></h2>
     <div class="inside">
       <div id="askProjectField"><label for="askProject">For which project?</label><select id="askProject" required></select></div>
-      <label for="askSubject">Title</label>
-      <input id="askSubject" required maxlength="200" autocomplete="off">
-      <fieldset><legend id="askWhatLabel"></legend><div id="askWhat"></div></fieldset>
-      <label for="askWhy">What for? The keeper decides on that.</label>
+      <label for="askMatter">What do you need?</label>
+      <select id="askMatter" required></select>
+      <fieldset id="askWhatField"><legend id="askWhatLabel"></legend><div id="askWhat"></div></fieldset>
+      <label for="askWhy">What for? The answer depends on that.</label>
       <textarea id="askWhy" rows="3" required maxlength="5000"></textarea>
+      <p class="muted small" id="askWho"></p>
       <p id="askError" class="state bad" role="alert"></p>
       <div class="actions"><button class="btn" type="button" data-close>Cancel</button><button class="btn person" id="confirmAsk">Ask</button></div>
+    </div>
+  </form>
+</dialog>
+<dialog id="change" aria-labelledby="changeTitle">
+  <form method="dialog">
+    <h2 id="changeTitle"></h2>
+    <div class="inside">
+      <p class="muted" id="changeHint"></p>
+      <div id="changeWhat"></div>
+      <p id="changeError" class="state bad" role="alert"></p>
+      <div class="actions"><button class="btn" type="button" data-close>Cancel</button><button class="btn person" id="confirmChange">Change it</button></div>
     </div>
   </form>
 </dialog>

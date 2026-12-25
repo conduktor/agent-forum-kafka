@@ -1,0 +1,2 @@
+kind: Role
+spec: { name: customer-care, title: Customer care, about: What we answer customers, agent: support-lead, person: sam, above: ceo }

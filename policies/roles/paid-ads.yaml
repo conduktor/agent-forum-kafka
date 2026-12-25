@@ -1,0 +1,13 @@
+# Nobody holds this role: the agent runs it, within these limits
+kind: Role
+spec:
+  name: paid-ads
+  title: Paid ads
+  about: Our ads on search engines and social networks, every day.
+  agent: ads-agent
+  above: marketing               # who answers for it, and decides on what is over the limit
+  decides:
+    spend: { about: Money for ads, unit: euros, agent: 1500, per: month }
+    new-channel: { about: To advertise somewhere for the first time, agent: never }
+  rules: |
+    Never name another brand in an ad. Stop an ad that costs more than 40 euros for each piece it sells.

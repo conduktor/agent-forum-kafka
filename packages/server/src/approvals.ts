@@ -1,9 +1,9 @@
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto'
 
-/** What a person decided, or a desk gave, for the system that acts on it: it does not have to believe the agent. */
+/** What a person decided, or a role gave, for the system that acts on it: it does not have to believe the agent. */
 export type Approval = {
   project: string
-  /** decision: a person answered a question, in whatever words it was asked. grant: a desk gave something, and it is counted. */
+  /** decision: a person answered a question, in whatever words it was asked. grant: a role said yes to what was asked of it, and it is counted. */
   kind: 'decision' | 'grant'
   /** The agent that asked, and the only one that may use it. */
   agent: string
@@ -16,6 +16,8 @@ export type Approval = {
   /** The question, as the person saw it. */
   question: string
   data: Record<string, unknown>
+  /** Of a grant: all that the request was about, such as the words to publish, as they were when it was allowed. */
+  terms?: Record<string, unknown>
   at: number
 }
 
@@ -34,7 +36,7 @@ export function approvals(secret: string) {
   const publicKey = createPublicKey(key)
   return {
     /** One of our own, that is still valid. */
-    check(token: string): { kind: string; aud: string; sub: string; jti: string; by: string; data: Record<string, unknown>; exp: number } | undefined {
+    check(token: string): { kind: string; aud: string; sub: string; jti: string; by: string; data: Record<string, unknown>; terms?: Record<string, unknown>; exp: number } | undefined {
       const [head = '', body = '', signature = ''] = token.split('.')
       if (!verify(null, Buffer.from(`${head}.${body}`), publicKey, Buffer.from(signature, 'base64url'))) return
       const claims = JSON.parse(Buffer.from(body, 'base64url').toString())

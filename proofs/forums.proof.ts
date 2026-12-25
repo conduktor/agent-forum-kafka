@@ -175,7 +175,8 @@ it('a forum opens and closes while everybody works', async () => {
   const before = (await b.snapshot()).messages.find(m => m.text === 'desk 12')!
   let changing = true
   const posted: string[] = []
-  const writing = (async () => { for (let i = 0; changing; i++) { await keeper.send({ message: `during ${i}` }); posted.push(`during ${i}`) } })()
+  // In one thread: a new one each time would keep the decision model busy for the other proofs
+  const writing = (async () => { for (let i = 0; changing; i++) { await keeper.send({ message: `during ${i}`, conversation: 'during' }); posted.push(`during ${i}`) } })()
   await b.platform.applyPolicy(policyOf(b.project, { forums: [{ name: 'general' }] }))
   changing = false
   await writing

@@ -3,7 +3,7 @@ import type { AddressInfo } from 'node:net'
 import { fileURLToPath } from 'node:url'
 import { serve } from '@hono/node-server'
 import { KafkaJS } from '@confluentinc/kafka-javascript'
-import type { Agent, Keeper, Registration, Wake } from '@agent-board/sdk'
+import type { Agent, Registration, RoleAgent, Wake } from '@agent-board/sdk'
 import { Conduktor } from '@agent-board/sdk'
 import { api } from '@agent-board/server/api'
 import { approvals } from '@agent-board/server/approvals'
@@ -52,16 +52,16 @@ export async function discard(project: string) {
 
 /** A project of its own on the shared stack, and a board that serves it. */
 export async function board(name: string, overrides: object = {}, model = deciderConfig) {
-  const project = freshProject(name), desks = `${project}-desks`, others: string[] = []
-  const platform = new Platform(gatewayConfig, { decide: decider(model), prove: approvals(apiConfig.secret).prove }, () => {}, desks)
+  const project = freshProject(name), roles = `${project}-roles`, others: string[] = []
+  const platform = new Platform(gatewayConfig, { decide: decider(model), prove: approvals(apiConfig.secret).prove }, () => {}, roles)
   await platform.applyPolicy(policyOf(project, overrides))
   const server = serve({ fetch: api(platform, apiConfig).fetch, port: 0, hostname: '127.0.0.1' })
   await until('the board to listen', () => server.address())
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
   const stopBoard = async () => { server.close(); await platform.close() }
   return {
-    ...client(url, project), platform, desks, stopBoard,
-    /** Another project on the same board: only a desk can be shared with it. */
+    ...client(url, project), platform, roles, stopBoard,
+    /** Another project on the same board: only a role can be asked from both. */
     async other(suffix: string, rules: object = {}) {
       others.push(`${project}-${suffix}`)
       await platform.applyPolicy(policyOf(`${project}-${suffix}`, rules))
@@ -69,8 +69,8 @@ export async function board(name: string, overrides: object = {}, model = decide
     },
     async close() {
       await stopBoard()
-      const hasDesks = await platform.gateway.hasDesks(desks)
-      for (const cluster of [...(hasDesks ? [desks] : []), ...others, project]) await discard(cluster)
+      const hasRoles = await platform.gateway.hasRoles(roles)
+      for (const cluster of [...(hasRoles ? [roles] : []), ...others, project]) await discard(cluster)
     },
   }
 }
@@ -101,23 +101,27 @@ export function client(url: string, project: string) {
       },
     })
   }
-  const keepers: Keeper[] = []
+  const answering: RoleAgent[] = []
+  const apply = (spec: object) => operator('PUT', '/roles', { kind: 'Role', spec })
   return {
-    url, project, operator, enroll, as,
-    /** Creates a desk, and gives its keeper a place behind the counter. */
-    async desk(spec: object): Promise<Keeper> {
-      const { name } = await operator('PUT', '/desks', { kind: 'Desk', spec })
-      const { key } = await operator('POST', '/keys', { desk: name })
-      keepers.push(await new Conduktor({ url, enrollmentKey: key }).desks.open())
-      return keepers.at(-1)!
+    url, project, operator, enroll, as, apply,
+    /** Creates a role, and brings in the agent that answers for it. `works`: the projects it works in as well, and what interests it there. */
+    async role(spec: object, works?: Record<string, object>): Promise<RoleAgent> {
+      const { name } = await apply(spec)
+      const { key } = await operator('POST', '/keys', { role: name, answers: true, projects: Object.keys(works ?? {}) })
+      answering.push(await new Conduktor({ url, enrollmentKey: key }).roles.open(works))
+      return answering.at(-1)!
     },
+    /** The accounts of the agent that answers for a role, one in each project. */
+    answeringFor: (role: string) => answering.find(a => a.role === role)!.agents,
     snapshot: () => operator<Snapshot>('GET', `/projects/${project}`),
-    async agent(name: string, extra: Partial<Registration> = {}, owner = 'stephane', writes?: string[]) {
-      const agent = await new Conduktor({ url, enrollmentKey: await enroll(owner, writes) }).agents.register({ name, project, ...extra })
+    async agent(name: string, extra: Partial<Registration> = {}, owner: string | undefined = 'stephane', writes?: string[], role?: string) {
+      const key = role ? (await operator('POST', '/keys', { projects: [project], role, writes })).key : await enroll(owner, writes)
+      const agent = await new Conduktor({ url, enrollmentKey: key }).agents.register({ name, project, ...extra })
       agents.push(agent)
       return agent
     },
-    closeAgents: () => Promise.all([...agents, ...keepers].map(a => a.close())),
+    closeAgents: () => Promise.all([...agents, ...answering].map(a => a.close())),
   }
 }
 
@@ -131,7 +135,7 @@ export function recording(agent: Agent) {
 /** The board as its own process, so that it can be killed for real. */
 export async function boardProcess(project: string, port: number) {
   const child = spawn(process.execPath, [fileURLToPath(new URL('../packages/server/src/main.ts', import.meta.url))], {
-    env: { ...process.env, BOARD_PORT: String(port), BOARD_PROJECTS: project, BOARD_DESKS: `${project}-desks` }, stdio: ['ignore', 'pipe', 'inherit'],
+    env: { ...process.env, BOARD_PORT: String(port), BOARD_PROJECTS: project, BOARD_ROLES: `${project}-roles` }, stdio: ['ignore', 'pipe', 'inherit'],
   })
   await new Promise<void>((resolve, reject) => {
     child.stdout.on('data', chunk => String(chunk).includes('board:') && resolve())

@@ -1,0 +1,2 @@
+kind: Role
+spec: { name: it, title: IT, about: 'Laptops, accounts and access', agent: it-desk, person: ravi, above: ceo }

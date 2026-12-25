@@ -1,0 +1,13 @@
+kind: Role
+spec:
+  name: ceo
+  title: CEO
+  about: What engages the whole company, and what is said in its name.
+  agent: chief-of-staff          # answers first, whether somebody holds the role or not
+  person: claire                 # nobody is above this role, so a person has to hold it
+  decides:
+    spend: { about: Money above what the others may allow, unit: euros, agent: never }
+    post: { about: Something published on the profile of the CEO, agent: never }
+  rules: |
+    A post is short, plain and about what we make. Take out superlatives, hashtags and emojis yourself.
+    Say in one sentence what speaks for a request, and what against it.

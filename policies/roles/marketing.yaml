@@ -1,0 +1,15 @@
+kind: Role
+spec:
+  name: marketing
+  title: Head of marketing
+  about: What we show and sell, and the collections.
+  agent: marketing-deputy
+  person: mia
+  above: ceo
+  decides:
+    spend: { about: Money for a campaign, unit: euros, agent: 1000, person: 4000, per: month }
+    order-size: { about: How many pieces of a product to order, choice: true, agent: never }
+    supplier: { about: To change who makes something, agent: never }
+  rules: |
+    Between two quantities, advise the one with a margin when the last season sold out, which the Skagen coat did.
+    Never advise a supplier we did not work with.

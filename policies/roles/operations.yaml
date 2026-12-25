@@ -1,0 +1,17 @@
+kind: Role
+spec:
+  name: operations
+  title: Operations
+  about: Stock, forecasts, and the photo studio that the whole company shares.
+  agent: studio-keeper
+  person: dana
+  above: ceo
+  decides:
+    studio:
+      about: The photo studio, next week
+      unit: half-days
+      holds: [Monday morning, Monday afternoon, Tuesday morning, Tuesday afternoon, Wednesday morning, Wednesday afternoon]
+      agent: 2                   # for one project, in all
+  rules: |
+    Give the half-day that is asked when it is there. When it is not, do not refuse: give the free one closest to it, and say so.
+    Only when nothing is left, let them wait.

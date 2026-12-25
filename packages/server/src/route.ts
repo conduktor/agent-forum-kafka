@@ -1,11 +1,13 @@
 import { z } from 'zod'
 import { isPerson, nameOf, PERSON, personOf } from './people.ts'
-import type { Desk, Policy } from './policy.ts'
+import type { Policy } from './policy.ts'
 import { hidden, mayUse } from './policy.ts'
-import type { Entry, Register } from './register.ts'
+import type { Entry } from './register.ts'
+import { isPending } from './register.ts'
 import type { Agent, Delivery, State, Task } from './state.ts'
 import { deliveryKey, inboxOf, isOngoing, memberOf, openDelivery, openerOf, openRequests, outcomeOf, sentInLastMinute, taskFor, threadKey, wakesInConversation, wakesInLastHour } from './state.ts'
-import { applicantOf, routeAtDesk } from './desk.ts'
+import type { Office } from './role.ts'
+import { roleAt, routeAtRole, settleByPerson } from './role.ts'
 import { relianceOn } from './trace.ts'
 
 export const What = z.union([z.number().positive(), z.array(z.string().trim().min(1).max(60)).min(1).max(500)])
@@ -34,12 +36,16 @@ export const BodySchema = z.object({
   task: z.literal(true).optional(),
   /** From whoever has the task: not for me. It goes to the next one. */
   pass: z.literal(true).optional(),
-  /** At a desk: how much of it, or which. */
+  /** Asks a role for something it decides, as its policy calls it, and how much of it, or which. With `options`, to choose one. */
+  matter: z.string().max(40).optional(),
   wants: What.optional(),
-  /** From the keeper of the desk, in the thread of a request: what it gives, or that it does not, or that it has to wait until something comes back. */
-  gives: What.optional(),
+  /** From who answers for the role, in the thread of a request: yes, to all of it or to this much. With `choice` when there are options. */
+  gives: z.union([What, z.literal(true)]).optional(),
   refuses: z.literal(true).optional(),
+  /** It has to wait until something comes back. */
   line: z.literal(true).optional(),
+  /** Not for me to say, or I do not know: it goes to whoever comes next. */
+  raises: z.literal(true).optional(),
   /** What was given comes back. */
   returns: z.literal(true).optional(),
 })
@@ -48,7 +54,7 @@ export type Body = z.infer<typeof BodySchema>
 export type Incoming = { ref: string; forum: string; at: number; sender: string; conversation: string; value: unknown }
 
 export type SuppressReason = 'malformed' | 'duplicate' | 'unknown-sender' | 'sender-stopped' | 'rate-limit' | 'delegation-depth' | 'too-many-recipients' | 'no-such-request' | 'already-answered' | 'no-such-message' | 'already-marked' | 'hidden-from-person' | 'not-yours'
-  | 'already-used' | 'task-for-one' | 'not-the-holder' | 'parts-open' | 'not-the-keeper' | 'nothing-to-settle' | 'not-there'
+  | 'already-used' | 'task-for-one' | 'not-the-holder' | 'parts-open' | 'not-for-you' | 'nothing-to-settle' | 'not-there' | 'no-such-matter'
 /** correction: told as soon as possible, which for a stopped agent is when it is let back in. */
 export type HoldReason = 'hourly-cap' | 'thread-cap' | 'mailbox-full' | 'correction'
 
@@ -84,8 +90,9 @@ export type Decision = {
   /** The task of this thread goes to this agent, whoever has it. */
   handed?: string
   pass?: true
-  /** The request of this thread at a desk, as it is after this post. */
+  /** The request of this thread to a role, as it is after this post. `raised`: its author did not know, or left it to who comes next. */
   entry?: Entry
+  raised?: true
   /** From a person: the message they mark as wrong, and those written because of it. */
   correction?: { of: string; rests: string[] }
   /** The author goes on from something wrong, and has not read this correction yet. Those who hear it have to be told as well. */
@@ -94,11 +101,14 @@ export type Decision = {
 
 /** Which agents a new thread concerns. `tell`: it was marked as wrong meanwhile, so they get the correction. */
 export type Match = { type: 'match'; at: number; ref: string; scores: Record<string, number>; deliveries: Delivery[]; tell?: { correction: string; agents: string[] } }
-/** A post that had to wait goes to its agent. `again`: it had it before, and something changed since. */
-export type Release = { type: 'release'; at: number; ref: string; agent: string; reasons: string[]; again?: true; entry?: Entry }
+/**
+ * A post that had to wait goes to its agent. `again`: it had it before, and something changed since. With `entry`, a request
+ * goes on: `options` to a person who has to decide, `instead` of somebody who does not have to any more.
+ */
+export type Release = { type: 'release'; at: number; ref: string; agent: string; reasons: string[]; again?: true; entry?: Entry; options?: string[]; instead?: string }
 /** Its agent left before it was done, and another one takes over. Without `from`, nobody had this task. Without `to`, nobody else can take it. */
 export type Handover = { type: 'handover'; at: number; ref: string; from?: string; to?: string; why?: 'left' | 'failed' }
-/** What a desk gave was handed over, by a system that showed its ticket. It cannot be given back any more. */
+/** What a role gave was handed over, by a system that showed its ticket. It cannot be given back any more. */
 export type Use = { type: 'use'; at: number; ref: string; entry: Entry }
 export type LogEntry = Decision | Match | Release | Handover | Use
 
@@ -107,12 +117,9 @@ export const CONCERNED = 0.5
 
 type Post = { sender: string; forum: string; conversation: string }
 type Recipient = { reasons: string[]; barred?: boolean }
-/** The desks of the company, which are not part of a project. */
-export type Desks = { serving: (project: string, forum: string) => Desk | undefined; register: Register }
-
 const matchRecipients = (state: State, policy: Policy, { sender, forum, conversation }: Post, owner: string | undefined, body: Body) => {
-  // Whoever is only there for a desk must not find out who works on the project by trying names
-  const isOutsider = isPerson(sender) ? state.people.get(sender)?.guest : state.agents.get(sender)?.desk !== undefined
+  // Whoever is only there for a role must not find out who works on the project by trying names
+  const isOutsider = isPerson(sender) ? state.people.get(sender)?.guest : state.agents.get(sender)?.guest
   const met = isOutsider ? new Set((state.threads.get(threadKey(forum, conversation)) ?? []).map(ref => state.decisions.get(ref)!.sender)) : undefined
   const matched = new Map<string, Recipient>()
   const unknown: string[] = []
@@ -154,26 +161,28 @@ const causeOf = (state: State, sender: string, written: string | undefined): Dec
  * A person's answer goes straight to the agent that asked: no cap applies, a human already decided. It starts
  * a new chain of delegation in that person's name.
  */
-function routeAnswer(state: State, policy: Policy, decision: Decision, body: Body | undefined, now: number): Decision {
-  const request = body?.answers && state.requests.get(body.answers)
+function routeAnswer(state: State, policy: Policy, office: Office | undefined, decision: Decision, body: Body, now: number): Decision {
+  const request = body.answers && state.requests.get(body.answers)
   if (!request || !request.people.includes(decision.sender)) return { ...decision, suppressed: 'no-such-request' }
-  if (request.answer) return { ...decision, suppressed: 'already-answered' }
-  if (!body?.choice || !request.options.includes(body.choice)) return { ...decision, suppressed: 'malformed' }
-  // What a desk may not give without them goes straight to whoever asked for it. Its keeper has nothing left to do
-  const entry = state.entries.get(threadKey(decision.forum, decision.conversation)), isGift = entry?.status === 'asked' && state.decisions.get(request.ref)?.entry !== undefined
-  const isGiven = isGift && body.choice === request.options[0]
-  const agent = isGift ? applicantOf(state, entry) : request.from, reasons = [isGift ? (isGiven ? 'grant' : 'refused') : 'answer'], asker = state.agents.get(agent)
+  if (request.answer || request.withdrawn) return { ...decision, suppressed: 'already-answered' }
+  if (!body.choice || !request.options.includes(body.choice)) return { ...decision, suppressed: 'malformed' }
+  const answered: Decision = { ...decision, cause: { ref: request.ref, source: 'declared' }, root: state.decisions.get(request.ref)!.root, answer: { request: request.ref, choice: body.choice } }
+  const entry = state.entries.get(threadKey(decision.forum, decision.conversation))
+  if (office && entry?.status === 'asked' && entry.turn === request.ref) {
+    const settled = settleByPerson(state, policy, office, answered, entry, body, now)
+    return settled.suppressed ? { ...decision, suppressed: settled.suppressed } : { ...answered, ...settled } // refused, it is no answer: they can give another one
+  }
+  const agent = request.from, reasons = ['answer'], asker = state.agents.get(agent)
   return {
-    ...decision,
-    cause: { ref: request.ref, source: 'declared' },
-    root: state.decisions.get(request.ref)!.root,
-    answer: { request: request.ref, choice: body.choice },
-    ...(isGift ? { entry: { ...entry, status: isGiven ? 'held' as const : 'refused' as const, by: decision.sender, since: now, ...(isGiven ? { gift: decision.ref } : {}) } } : {}),
-    deliveries: [...(isGift ? [{ agent: request.from, reasons: ['settled'], mode: 'told' as const }] : []), isPerson(agent) ? { agent, reasons, mode: 'told' } : asker?.stopped ? { agent, reasons, mode: 'dropped', held: 'recipient-stopped' }
+    ...answered,
+    deliveries: [asker?.stopped ? { agent, reasons, mode: 'dropped', held: 'recipient-stopped' }
       : !mayUse(policy, decision.forum, asker) ? { agent, reasons, mode: 'dropped', held: 'not-a-member' } // the forum was closed to it since
       : { agent, reasons, mode: 'wake' }],
   }
 }
+
+/** It settled a request, or passed it on to who may: not something one said. */
+export const isVerdict = ({ ref, entry }: Decision) => entry !== undefined && entry.ref !== ref
 
 /**
  * A person marks a message as wrong, or an agent takes back its own. Everyone who heard it, or something said because of it,
@@ -181,14 +190,14 @@ function routeAnswer(state: State, policy: Policy, decision: Decision, body: Bod
  */
 function routeCorrection(state: State, policy: Policy, decision: Decision, of: string, also: string[], now: number): Decision {
   const wrong = state.decisions.get(of)
-  // What a person answered or a desk gave is a decision, not a claim
-  if (!wrong || wrong.suppressed || wrong.answer || wrong.entry?.what !== undefined || wrong.forum !== decision.forum) return { ...decision, suppressed: 'no-such-message' }
+  // What a person answered or a role gave is a decision, not a claim
+  if (!wrong || wrong.suppressed || wrong.answer || isVerdict(wrong) || wrong.forum !== decision.forum) return { ...decision, suppressed: 'no-such-message' }
   if (!isPerson(decision.sender) && wrong.sender !== decision.sender) return { ...decision, suppressed: 'not-yours' }
   // Taking a correction back is for whoever made it: nobody undoes what somebody else said without them
   if (wrong.correction && wrong.sender !== decision.sender) return { ...decision, suppressed: 'not-yours' }
   if (state.corrections.has(of)) return { ...decision, suppressed: 'already-marked' }
   // A request that is taken back asks for nothing any more. What was given already has to be given back
-  const entry = state.entries.get(threadKey(wrong.forum, wrong.conversation)), isWithdrawn = entry?.ref === of && ['open', 'line', 'asked'].includes(entry.status)
+  const entry = state.entries.get(threadKey(wrong.forum, wrong.conversation)), isWithdrawn = entry?.ref === of && isPending(entry)
   const { rests, agents } = relianceOn(state, of, also.map(reference => named(state, reference)))
   const reasons = ['correction']
   return {
@@ -214,7 +223,7 @@ const missedCorrection = (state: State, agent: string, cause: string | undefined
 const toBeTold = (state: State, policy: Policy, agent: string, correction: string) =>
   !isPerson(agent) && !state.delivered.get(agent)?.has(correction) && mayUse(policy, state.decisions.get(correction)!.forum, state.agents.get(agent))
 
-export function route(state: State, policy: Policy, incoming: Incoming, now: number, desks?: Desks): Decision {
+export function route(state: State, policy: Policy, incoming: Incoming, now: number, office?: Office): Decision {
   const { ref, forum, sender, conversation } = incoming
   const base = { type: 'message' as const, ref, at: now, receivedAt: incoming.at, sender, forum, conversation, root: ref, depth: 0, deliveries: [], unknown: [] }
   const person = isPerson(sender)
@@ -225,13 +234,14 @@ export function route(state: State, policy: Policy, incoming: Incoming, now: num
   const body = parsed.data
   const signed = { ...base, id: body.id, initiator: author.owner, }
   if (person && body.corrects) return routeCorrection(state, policy, signed, body.corrects, body.also, now)
-  if (person && body.answers) return routeAnswer(state, policy, signed, body, now)
+  if (person && body.answers) return routeAnswer(state, policy, office, signed, body, now)
 
   // A person who steps in starts a new chain in their own name, tied to what they reply to
   const cause = person ? (body.causedBy && state.decisions.has(body.causedBy) ? { ref: body.causedBy, source: 'declared' as const } : undefined) : causeOf(state, sender, body.causedBy)
   const parent = cause && state.decisions.get(cause.ref)
   const thread = threadKey(forum, conversation), opens = !state.opened.has(thread)
-  const desk = desks?.serving(policy.project, forum), asked = desk?.keeper === sender ? state.entries.get(thread) : undefined
+  const role = office && roleAt(office, policy.project, forum), entry = state.entries.get(thread)
+  const stands = role && (office.roles.get(entry?.stands ?? '') ?? role), isAnswering = entry !== undefined && stands?.agent === sender && state.agents.get(sender)?.role === stands.name && entry.from !== sender
   const task = state.tasks.get(thread), isHolder = !person && task?.holder === sender && isOngoing(state, task)
   const isDropped = !person && !isHolder && task && isOngoing(state, task) && openerOf(state, task)?.agent === sender && body.done
   // The platform calls it in once the work is over. What it says is not one more step of that work
@@ -241,8 +251,8 @@ export function route(state: State, policy: Policy, incoming: Incoming, now: num
     cause,
     root: parent?.root ?? ref,
     initiator: person ? author.owner : (parent?.initiator ?? author.owner),
-    // To say how a task ended is to go back up, not one step further. So is the answer of a desk
-    depth: (isHolder && (body.done || body.pass)) || isDropped ? state.decisions.get(task.ref)!.depth : asked ? state.decisions.get(asked.ref)!.depth : parent && !person && !comesLast ? parent.depth + 1 : 0,
+    // To say how a task ended is to go back up, not one step further. So is the answer of a role
+    depth: (isHolder && (body.done || body.pass)) || isDropped ? state.decisions.get(task.ref)!.depth : isAnswering ? state.decisions.get(entry.ref)!.depth : parent && !person && !comesLast ? parent.depth + 1 : 0,
   }
 
   if (state.seen.has(`${sender}/${body.id}`)) return { ...decision, suppressed: 'duplicate' }
@@ -254,10 +264,11 @@ export function route(state: State, policy: Policy, incoming: Incoming, now: num
   if (!person && (body.done || body.pass) && !isHolder && !isDropped) return { ...decision, suppressed: 'not-the-holder' }
   if (isHolder && body.done && [...state.tasks.values()].some(t => t.parent === thread && isOngoing(state, t))) return { ...decision, suppressed: 'parts-open' }
   // A person must not approve what they cannot see: these fields are masked for them too
-  if ((body.options || body.wants !== undefined) && hidden(policy, body.data).length > 0) return { ...decision, suppressed: 'hidden-from-person' }
-  const settled = desk && routeAtDesk(state, policy, desk, desks!.register, decision, body, opens, now)
+  if ((body.options || body.matter !== undefined || body.gives !== undefined || body.raises) && hidden(policy, body.data).length > 0) return { ...decision, suppressed: 'hidden-from-person' }
+  const settled = role && routeAtRole(state, policy, role, office, decision, body, opens, now)
   if (settled) return settled
 
+  if (role && body.task) return { ...decision, suppressed: 'malformed' } // one asks a role, and gives work to agents
   const isTask = opens && body.task === true, isHanded = !opens && body.task === true && task !== undefined && isOngoing(state, task) && (person || (!isHolder && openerOf(state, task)?.agent === sender))
   if (body.task && !opens && !isHanded) return { ...decision, suppressed: 'not-the-holder' }
   const lead = isTask && person && body.to.length === 0 && policy.lead && state.agents.get(policy.lead)
@@ -265,9 +276,14 @@ export function route(state: State, policy: Policy, incoming: Incoming, now: num
   if (matched.size > policy.messaging.maxRecipients) return { ...decision, unknown, suppressed: 'too-many-recipients' }
   const named = [...matched].filter(([name, { barred }]) => !isPerson(name) && !barred && !state.agents.get(name)!.stopped).map(([name]) => name)
   if (isTask ? [...matched.keys()].filter(name => !isPerson(name)).length > 1 : isHanded && named.length !== 1) return { ...decision, unknown, suppressed: 'task-for-one' }
-  // At a counter, who asks and who keeps it talk to each other without a name
-  const other = !desk || body.done ? undefined : sender !== desk.keeper ? (opens || matched.size === 0) && desk.keeper : matched.size === 0 && !opens && state.decisions.get(state.threads.get(thread)![0]!)?.sender
-  if (other && other !== sender && !matched.has(other) && (isPerson(other) || state.agents.has(other))) matched.set(other, { reasons: ['addressed'] })
+  // Who asks a role and who answers for it talk to each other without a name
+  if (role && stands && !body.done) {
+    const opener = opens ? undefined : state.decisions.get(state.threads.get(thread)?.[0] ?? '')?.sender, holder = stands.person && personOf(stands.person)
+    const other = sender === stands.agent || sender === holder ? opener : stands.agent
+    if (other && other !== sender && !matched.has(other) && (opens || matched.size === 0) && (isPerson(other) || state.agents.has(other))) matched.set(other, { reasons: ['addressed'] })
+    // It asks for nothing: the person who holds the role should know of it as well
+    if (opens && holder && holder !== sender && state.people.has(holder) && !matched.has(holder)) matched.set(holder, { reasons: ['told'] })
+  }
   // It hears of all the parts together, once the last one is over: not of each by itself
   const opener = isHolder && body.done ? (openerOf(state, task)?.agent ?? task.by) : undefined
   if (opener) matched.set(opener, { reasons: ['done'] })
@@ -297,11 +313,11 @@ export function route(state: State, policy: Policy, incoming: Incoming, now: num
  * author. When its author called somebody by name, only those that wait for the others. What such an agent opens itself is
  * a conclusion about work that is over: it wakes nobody but those it names, or the work would start again.
  * For a task, everyone it could go to, whoever has it now: that one may pass it on.
- * At a desk, nobody: its keeper gets what is asked there, and its auditor what was settled.
+ * Where one asks a role, nobody: its agent gets what is asked there, and its auditor what was settled.
  */
 export function candidates(state: State, policy: Policy, { forum, sender, deliveries, task }: Pick<Decision, 'forum' | 'sender' | 'deliveries' | 'task'>): Agent[] {
   const author = state.agents.get(sender), group = author?.group
-  if (author?.waitsForOthers || policy.forums.find(f => f.name === forum)?.desk) return []
+  if (author?.waitsForOthers || policy.forums.find(f => f.name === forum)?.counter) return []
   const called = new Set(task ? [] : deliveries.map(d => d.agent))
   return [...state.agents.values()].filter(a => a.interest && !a.stopped && a.name !== sender && !called.has(a.name)
     && (called.size === 0 || a.waitsForOthers) && !(group && a.group === group) && mayUse(policy, forum, a))
@@ -350,7 +366,7 @@ export function nextRelease(state: State, policy: Policy, now: number): Release 
 export const SETTLED_MS = 2000
 
 /**
- * Whether nobody but those that wait for the others, or check a desk, has anything left to do about these posts, nor about what was written
+ * Whether nobody but those that wait for the others, or check a role, has anything left to do about these posts, nor about what was written
  * because of them, in any thread. `but`: a task that does not count, to find out whether its holder is all it waits for.
  */
 export function isOver(state: State, policy: Policy, refs: string[], now: number, but?: Task): boolean {
@@ -359,7 +375,7 @@ export function isOver(state: State, policy: Policy, refs: string[], now: number
   return [...all].every(ref => {
     const post = state.decisions.get(ref)!, thread = threadKey(post.forum, post.conversation)
     const task = post.task && state.tasks.get(thread), entry = post.entry && state.entries.get(thread)
-    if ((task && task.thread !== but?.thread && isOngoing(state, task)) || (entry && ['open', 'line', 'asked'].includes(entry.status))) return false
+    if ((task && task.thread !== but?.thread && isOngoing(state, task)) || (entry && isPending(entry))) return false
     return !state.unjudged.has(ref) && now - (post.receivedAt ?? post.at) > SETTLED_MS && post.deliveries.every(delivery => {
       const agent = state.agents.get(delivery.agent)
       if (agent && (agent.waitsForOthers || delivery.reasons.includes('audit') || agent.stopped || !mayUse(policy, post.forum, agent))) return true

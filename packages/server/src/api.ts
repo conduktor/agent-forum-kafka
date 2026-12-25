@@ -6,15 +6,16 @@ import { streamSSE } from 'hono/streaming'
 import { z } from 'zod'
 import { approvals } from './approvals.ts'
 import { sign, verify } from './credentials.ts'
-import type { DeskOffice } from './desks.ts'
+import type { RoleOffice } from './office.ts'
 import type { Platform } from './platform.ts'
 import { Refused } from './platform.ts'
-import { DeskSchema, mayUse, PolicySchema, titleOf, writableBy } from './policy.ts'
+import { accountableOf, counterOf, Limit, mayUse, PolicySchema, RoleSchema, servesIn, titleOf, writableBy } from './policy.ts'
 import type { Mail, Project } from './project.ts'
 import { What } from './route.ts'
 import { mailboxOf } from './mailbox.ts'
 import { nameOf, PERSON_NAME, personOf } from './people.ts'
-import { deskViews, snapshot } from './snapshot.ts'
+import { precedentsOf, roleViews, snapshot } from './snapshot.ts'
+import { isPending } from './register.ts'
 import { memberOf } from './state.ts'
 import { chainTo, consequencesOf, echoesOf, relianceOn, traceIdea, viewOf } from './trace.ts'
 
@@ -27,21 +28,26 @@ const Registration = z.strictObject({
   waitsForOthers: z.boolean().optional(),
 }).refine(r => r.interest || (!r.group && !r.waitsForOthers), 'say what interests this agent: a group shares the threads that concern it, and who waits for the others comes in on those')
   .refine(r => !(r.group && r.waitsForOthers), 'an agent that waits for the others has no group')
-const KeyRequest = z.union([
-  z.strictObject({ projects: z.array(z.string()).min(1), owner: z.string().regex(PERSON_NAME).optional(), writes: z.array(z.string().max(40)).max(50).optional(), days: z.number().positive().max(365).default(30) }),
-  z.strictObject({ desk: z.string(), days: z.number().positive().max(365).default(30) }),
-])
+/** `role`: its agents act for whoever holds it. `answers`: it is for the one that answers for the role, in every project it serves. `projects`: where they work. */
+const KeyRequest = z.strictObject({
+  projects: z.array(z.string()).default([]), owner: z.string().regex(PERSON_NAME).optional(), role: z.string().optional(), answers: z.literal(true).optional(),
+  writes: z.array(z.string().max(40)).max(50).optional(), days: z.number().positive().max(365).default(30),
+}).refine(k => k.projects.length > 0 || (k.role && k.answers), 'say in which projects').refine(k => !(k.role && k.owner), 'an agent acts for a role or for a person, not for both').refine(k => k.role || !k.answers, 'say for which role it answers')
+const ChangeRequest = z.strictObject({ matter: z.string().max(40).optional(), agent: Limit.optional(), person: Limit.optional(), rules: z.string().max(5000).optional(), holder: z.string().regex(PERSON_NAME).nullable().optional() })
+  .refine(c => c.matter !== undefined || (c.agent === undefined && c.person === undefined), 'say which matter this limit is for')
 const StopRequest = z.strictObject({ reason: z.string().min(1).max(500), by: z.string().regex(/^(?!person:)/, 'a person stops an agent on their own board').min(1).max(100) })
 
-const AnswerRequest = z.strictObject({ choice: z.string().max(60), comment: z.string().max(5000).default('') })
+/** `gives`: yes to this much of what was asked. */
+const AnswerRequest = z.strictObject({ choice: z.string().max(60), comment: z.string().max(5000).default(''), gives: What.optional() })
 
 /** `also`: messages that rest on it without a recorded link. */
 const WrongRequest = z.strictObject({ reason: z.string().trim().min(1).max(5000), also: z.array(z.string().max(80)).max(200).default([]) })
 const PostRequest = z.strictObject({
   title: z.string().trim().min(1).max(200).optional(), text: z.string().trim().max(20_000).default(''),
   to: z.array(z.string().max(100)).max(50).default([]), data: z.record(z.string(), z.unknown()).default({}), inReplyTo: z.string().max(80).optional(), done: z.literal(true).optional(),
-  task: z.literal(true).optional(), wants: What.optional(), returns: z.literal(true).optional(),
-}).refine(p => p.text || p.done || p.returns || p.task, 'say something')
+  task: z.literal(true).optional(), matter: z.string().max(40).optional(), wants: What.optional(), options: z.array(z.string().min(1).max(60)).min(2).max(5).optional(), returns: z.literal(true).optional(),
+  gives: z.union([What, z.literal(true)]).optional(), choice: z.string().max(60).optional(), refuses: z.literal(true).optional(), raises: z.literal(true).optional(),
+}).refine(p => p.text || p.done || p.returns || p.task || p.gives !== undefined || p.refuses || p.raises, 'say something')
 
 const MAILBOX_DAYS = 30
 
@@ -53,8 +59,8 @@ const HEARTBEAT_MS = 10_000
  * Tells a page whether to load again. A short answer rather than an open stream: a browser allows six connections to one
  * address for all its tabs, so a stream per tab leaves the seventh one blank.
  */
-const changes = (c: Context, desks: DeskOffice, { person, projects }: Viewer) =>
-  c.json({ version: [...projects.map(p => `${p.name}:${person ? printOf(p, person) : p.version}`), digest(deskViews(desks, projects, person))].join() })
+const changes = (c: Context, office: RoleOffice, { person, projects }: Viewer) =>
+  c.json({ version: [...projects.map(p => `${p.name}:${person ? printOf(p, person) : p.version}`), digest(roleViews(office, projects, person))].join() })
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('base64url').slice(0, 16)
 
 type Viewer = { person?: string; projects: Project[] }
@@ -90,20 +96,23 @@ export function api(platform: Platform, config: ApiConfig) {
     const key = verify(config.secret, bearer(c), 'enroll')
     if (!key) throw new Refused(401, 'invalid or expired enrollment key')
     const { project, ...request } = await read(c, Registration)
-    // The projects that a desk serves come and go with its policy, and not with the key of its keeper
-    if (!(key.desk ? platform.desk(key.desk).serves : key.projects).includes(project)) throw new Refused(403, `this enrollment key does not cover ${project}`)
-    if (key.desk && (request.interest || request.name !== platform.desk(key.desk).keeper)) throw new Refused(403, `this is the key of ${platform.desk(key.desk).keeper}, who keeps ${key.desk} and nothing else`)
-    const { token, expiresAt, masked } = await platform.register(project, { ...request, owner: key.desk ? platform.desk(key.desk).owner : key.owner, writes: key.writes, desk: key.desk })
+    const role = key.role === undefined ? undefined : platform.role(key.role), works = key.projects.includes(project)
+    // The projects that a role serves come and go with its policy, and not with the key of its agent
+    if (!works && !(role && key.answers && servesIn(platform.office.roles, role, project))) throw new Refused(403, `this enrollment key does not cover ${project}`)
+    if (key.answers && request.name !== role!.agent) throw new Refused(403, `this is the key of ${role!.agent}, who answers for ${role!.name}`)
+    if (!key.answers && request.name === role?.agent) throw new Refused(403, `${request.name} answers for ${role.name}, and takes the key made for that`)
+    if (!works && request.interest) throw new Refused(403, `${request.name} does not work in ${project}: it only answers for its role there`)
+    const { token, expiresAt, masked } = await platform.register(project, { ...request, role: key.role, owner: key.owner, writes: works ? key.writes : undefined, ...(works ? {} : { guest: true as const }) })
     const session = sign(config.secret, { use: 'session', project, agent: request.name, exp: expiresAt })
-    return c.json({ recordsUrl: config.publicRecordsUrl, token, session, expiresAt, masked })
+    return c.json({ recordsUrl: config.publicRecordsUrl, token, session, expiresAt, masked, role: key.role })
   })
 
-  /** For its keeper: who it is, and the projects where it has a counter. */
-  app.get('/v1/desk', c => {
+  /** For the agent that answers for a role: who it is, the projects where one can ask it, and those it works in. */
+  app.get('/v1/role', c => {
     const key = verify(config.secret, bearer(c), 'enroll')
-    if (!key?.desk) throw new Refused(401, 'the key of a desk is needed')
-    const { name, keeper, about, serves } = platform.desk(key.desk)
-    return c.json({ name, keeper, about, projects: platform.list().map(p => p.name).filter(p => serves.includes(p)) })
+    if (!key?.role || !key.answers) throw new Refused(401, 'the key of the agent of a role is needed')
+    const role = platform.role(key.role), { roles } = platform.office
+    return c.json({ name: role.name, agent: role.agent, about: role.about, projects: platform.list().map(p => p.name).filter(p => key.projects.includes(p) || servesIn(roles, role, p)), works: key.projects })
   })
 
   const session = (c: Context) => {
@@ -142,27 +151,34 @@ export function api(platform: Platform, config: ApiConfig) {
 
   app.get('/v1/agents', c => {
     const { agent, project: { state } } = session(c)
-    // A keeper is reached at its desk. It learns nothing of who works on the project
-    if (state.agents.get(agent)!.desk) return c.json([])
-    return c.json([...state.agents.values()].filter(a => !a.stopped && !a.desk).map(({ name, description, interest }) => ({ name, description, interest })))
+    // Who only answers for a role is reached there. It learns nothing of who works on the project
+    if (state.agents.get(agent)!.guest) return c.json([])
+    return c.json([...state.agents.values()].filter(a => !a.stopped && !a.guest).map(({ name, description, interest }) => ({ name, description, interest })))
   })
 
   /** The forums this agent can write in: what a prompt needs to know where to ask. */
   app.get('/v1/forums', c => {
     const { agent, project } = session(c)
     const writable = writableBy(project.policy, project.state.agents.get(agent)!)
-    return c.json(project.policy.forums.filter(f => !f.desk && writable.includes(f.name)).map(({ name, title, about }) => ({ name, title: titleOf({ title, name }), about })))
+    return c.json(project.policy.forums.filter(f => !f.counter && writable.includes(f.name)).map(({ name, title, about }) => ({ name, title: titleOf({ title, name }), about })))
   })
 
-  /** The desks that serve this agent, what they have left, and what it has or waits for there. Who has the rest is not said: it can be another project. */
-  app.get('/v1/desks', c => {
-    const { agent, project } = session(c)
-    const writable = writableBy(project.policy, project.state.agents.get(agent)!)
-    return c.json(platform.desks.list().filter(d => d.serves.includes(project.name) && writable.includes(d.name)).map(desk => {
-      const { name, about, unit, holds } = desk
-      const { register } = platform.desks
-      const yours = register.entries(name).filter(e => e.project === project.name && e.from === agent && ['open', 'line', 'asked', 'held'].includes(e.status))
-      return { name, title: titleOf(desk), about, unit, holds, left: register.left(desk), yours: yours.map(({ status, wants, what }) => ({ status, what: what ?? wants, ...(status === 'asked' ? { decides: personOf(desk.owner) } : {}) })) }
+  /**
+   * The roles one can ask here, what each decides and what is left of it, and what this agent has or waits for. Who has the rest
+   * is not said: it can be another project. Who answers for a role also gets its rules, and what people decided before.
+   */
+  app.get('/v1/roles', c => {
+    const { agent, project } = session(c), { roles, shown } = platform.office, now = Date.now()
+    const me = project.state.agents.get(agent)!, writable = writableBy(project.policy, me)
+    return c.json([...roles.values()].filter(r => writable.includes(counterOf(r.name))).map(role => {
+      const { name, about, person, decides, above } = role, isMine = role.agent === agent && me.role === name
+      const yours = shown.entries(name).filter(e => e.project === project.name && e.from === agent && (isPending(e) || e.status === 'held'))
+      return {
+        name, title: titleOf(role), about, person, answers: accountableOf(roles, name),
+        decides: Object.entries(decides).map(([matter, { about, unit, choice, holds, per, agent: alone, person: most }]) => ({ matter, about, unit, choice, holds, per, left: shown.left(role, matter, now), ...(isMine ? { alone, person: most } : {}) })),
+        yours: yours.map(({ status, matter, wants, what, choice, stands }) => ({ status, matter, what: what ?? wants, choice, ...(status === 'asked' ? { decides: personOf(roles.get(stands)!.person ?? '') } : {}) })),
+        ...(isMine ? { above, rules: role.rules, precedents: precedentsOf(platform.list(), role) } : {}),
+      }
     }))
   })
 
@@ -175,15 +191,15 @@ export function api(platform: Platform, config: ApiConfig) {
   })
 
   /**
-   * Whoever hands over what a desk gave shows the proof here first. Good for once, and not after it came back: that is what
+   * Whoever hands over what a role gave, or does what it allowed, shows the proof here first. Good for once, and not after it came back: that is what
    * a signature alone does not say. No other credential is needed than the proof.
    */
   app.post('/v1/grants/use', async c => {
     const { proof } = await read(c, z.strictObject({ proof: z.string().max(20_000) }))
     const claims = approvals(config.secret).check(proof)
     if (claims?.kind !== 'grant') throw new Refused(401, 'this is not a valid grant')
-    const { what, desk, from } = await platform.use(claims.aud, claims.jti)
-    return c.json({ desk, what, unit: claims.data.unit, agent: claims.sub, by: claims.by, project: claims.aud, askedBy: from })
+    const { role, matter, what, choice, from } = await platform.use(claims.aud, claims.jti)
+    return c.json({ role, matter, what, unit: claims.data.unit, choice, terms: claims.terms, agent: claims.sub, by: claims.by, project: claims.aud, askedBy: from })
   })
 
   /** What checks the approvals that people gave. Public: whoever acts on one can check it. */
@@ -205,12 +221,12 @@ export function api(platform: Platform, config: ApiConfig) {
   }
   app.get('/v1/mailbox', c => {
     const { person, projects } = mailbox(c)
-    return c.json(mailboxOf(projects(), person, platform.desks.list()))
+    return c.json(mailboxOf(projects(), person))
   })
   app.post('/v1/mailbox/:project/:ref', async c => {
     const { person, projects } = mailbox(c)
-    const { choice, comment } = await read(c, AnswerRequest)
-    await platform.answer(among(projects(), c.req.param('project')).name, person, c.req.param('ref'), choice, comment)
+    const { choice, comment, gives } = await read(c, AnswerRequest)
+    await platform.answer(among(projects(), c.req.param('project')).name, person, c.req.param('ref'), choice, comment, gives)
     return c.json({ answered: c.req.param('ref') })
   })
 
@@ -236,9 +252,9 @@ export function api(platform: Platform, config: ApiConfig) {
     }
     routes.get('/board', c => {
       const { person, projects } = viewerOf(c)
-      return c.json({ you: person && nameOf(person), opening: platform.isOpening, projects: projects.map(p => snapshot(p, person)), desks: deskViews(platform.desks, projects, person) })
+      return c.json({ you: person && nameOf(person), opening: platform.isOpening, projects: projects.map(p => snapshot(p, person)), roles: roleViews(platform.office, projects, person) })
     })
-    routes.get('/changes', c => changes(c, platform.desks, viewerOf(c)))
+    routes.get('/changes', c => changes(c, platform.office, viewerOf(c)))
     routes.get('/projects/:project/trace', c => {
       const { project, view } = looking(c)
       return c.json(traceIdea(project.state, c.req.query('phrase') ?? '', view))
@@ -262,10 +278,10 @@ export function api(platform: Platform, config: ApiConfig) {
     })
     routes.post('/projects/:project/messages/:ref/answer', async c => {
       const { person, project, mustSee } = looking(c)
-      const { choice, comment } = await read(c, AnswerRequest)
+      const { choice, comment, gives } = await read(c, AnswerRequest)
       const ref = c.req.param('ref')
       mustSee(ref)
-      await platform.answer(project.name, signer(person), ref, choice, comment)
+      await platform.answer(project.name, signer(person), ref, choice, comment, gives)
       return c.json({ answered: ref })
     })
     routes.post('/projects/:project/forums/:forum/posts', async c => {
@@ -290,6 +306,12 @@ export function api(platform: Platform, config: ApiConfig) {
     await platform.allow(project, name, person)
     return c.json({ allowed: name })
   })
+  /** What a role may do without asking, its rules in words, and who holds it. */
+  app.post('/v1/me/roles/:role', async c => {
+    const { person } = mailbox(c), role = c.req.param('role')
+    await platform.changeRole(role, person, await read(c, ChangeRequest))
+    return c.json(platform.role(role))
+  })
   app.route('/v1/me', board(c => { const { person, projects } = mailbox(c); return { person, projects: projects() } }))
 
   // ---- operators
@@ -304,15 +326,14 @@ export function api(platform: Platform, config: ApiConfig) {
     await platform.applyPolicy(spec)
     return c.json(spec)
   })
-  operator.put('/desks', async c => {
-    const { spec } = await read(c, DeskSchema)
-    await platform.applyDesk(spec)
+  operator.put('/roles', async c => {
+    const { spec } = await read(c, RoleSchema)
+    await platform.applyRole(spec)
     return c.json(spec)
   })
   operator.post('/keys', async c => {
-    const { days, ...asked } = await read(c, KeyRequest)
-    if ('desk' in asked) return c.json({ key: sign(config.secret, { use: 'enroll', projects: [], desk: platform.desk(asked.desk).name, exp: Date.now() + days * 86_400_000 }) })
-    const grant = asked
+    const { days, ...grant } = await read(c, KeyRequest)
+    if (grant.role) platform.role(grant.role)
     for (const name of grant.projects) await (grant.owner ? platform.addPerson(name, grant.owner) : platform.project(name))
     return c.json({ key: sign(config.secret, { use: 'enroll', ...grant, exp: Date.now() + days * 86_400_000 }) })
   })

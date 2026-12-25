@@ -1,15 +1,15 @@
-import type { Desk } from './policy.ts'
 import { mayUse, titleOf } from './policy.ts'
 import type { Project } from './project.ts'
-import type { Message, Request, State } from './state.ts'
+import type { Message, Request } from './state.ts'
 import { memberOf, restsOn, wrongOf } from './state.ts'
 import { chainTo } from './trace.ts'
 
 const ANSWERED = 50
 
-function giftOf(state: State, ref: string, desks: Desk[]) {
-  const entry = state.decisions.get(ref)!.entry, desk = desks.find(d => d.name === entry?.desk)
-  return entry && desk && { desk: titleOf(desk), unit: desk.unit, what: entry.what!, alone: desk.alone, to: entry.from, text: state.messages.get(entry.ref)?.text ?? '' }
+/** What a role is asked for, with its agent's word on it: `text` of the request itself is what that agent says. */
+function askedOf(project: Project, ref: string) {
+  const { state } = project, entry = state.decisions.get(ref)!.entry
+  return entry && { role: entry.role, stands: entry.stands, matter: entry.matter, what: entry.what, to: entry.from, text: state.messages.get(entry.ref)?.text ?? '', terms: project.termsOf(entry), context: project.contextOf(entry) }
 }
 
 /** Project, forum and thread, as the board titles them. */
@@ -20,7 +20,7 @@ function whereIs({ name, policy, state }: Project, message?: Message) {
 }
 
 /** One person's requests in all their projects: what waits for them, and what they decided. */
-export function mailboxOf(projects: Project[], person: string, desks: Desk[]) {
+export function mailboxOf(projects: Project[], person: string) {
   const all = projects.flatMap(project => {
     const { name, policy, state } = project
     // What an agent asks can rest on something said where this person may not read
@@ -32,8 +32,8 @@ export function mailboxOf(projects: Project[], person: string, desks: Desk[]) {
       const wrong = [restsOn(state, request.ref), ...chain.filter(ref => state.corrections.has(ref))].find(ref => ref !== undefined && sees(ref))
       return {
         ...request, project: name, text: message?.text ?? '', data: message?.data ?? {}, where: whereIs(project, message),
-        /** Its keeper wants to give this, and may not do it alone. `text` above is what the keeper says, and this is what was asked. */
-        gift: giftOf(state, request.ref, desks),
+        /** Somebody asked this of a role, and no agent may say yes to it. */
+        asked: askedOf(project, request.ref),
         actsFor: agent?.owner, stopped: agent?.stopped !== undefined,
         comment: request.answer && state.messages.get(request.answer.ref)?.text,
         /** What led to the request turned out to be wrong: the last thing a person should miss before they answer. */

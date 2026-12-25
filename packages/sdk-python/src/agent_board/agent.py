@@ -17,6 +17,7 @@ RETRIES = 6
 SILENCE_S = 25  # the board says it is alive more often than that
 KNOWN = 1000  # posts an agent keeps, not to read them again
 READS = 8  # posts it reads side by side
+AWAY = 22  # how often it tries a board that is away: for about a minute
 
 
 @dataclass(frozen=True)
@@ -63,31 +64,36 @@ What = float | list[str]
 
 @dataclass(frozen=True)
 class Grant:
-    """What a desk gave."""
+    """A yes from a role."""
 
-    desk: str
-    what: What
-    unit: str
+    role: str
     by: str
-    """Its keeper, or the person who allowed it."""
+    """The agent of a role alone, or a person."""
+    terms: dict[str, Any]
+    """The `data` of the request, with what the role changed in it."""
     proof: str
-    """A ticket for the system that hands the thing over. It shows it to the board, at `/v1/grants/use`, where it is good for once."""
+    """A ticket for the system that acts on it. It shows it to the board, at `/v1/grants/use`, where it is good for once."""
     conversation: str
+    matter: str | None = None
+    what: What | None = None
+    unit: str | None = None
+    choice: str | None = None
 
 
 @dataclass(frozen=True)
-class Desk:
-    """Something the company has only so much of, and hands out at one place."""
+class Role:
+    """Who may say yes to what in the company, whether a person holds the role today or an agent alone."""
 
     name: str
     title: str
     about: str
-    unit: str
-    holds: What
-    left: What
-    """What nobody has right now, in any project."""
+    decides: list[dict[str, Any]]
+    """Each `matter` it decides, with its `unit` and what is `left` where there is only so much of it."""
     yours: list[dict[str, Any]]
     """What this agent has from it (`held`), or waits for: `open`, `line`, or `asked` when the person in `decides` has to say yes."""
+    person: str | None = None
+    answers: str | None = None
+    """Who holds it, and who answers for it when nobody does."""
 
 
 @dataclass(frozen=True)
@@ -184,7 +190,7 @@ class Message:
     """What this agent gave to others, when it is called back about that."""
     grant: Grant | None = None
     request: dict[str, Any] | None = None
-    """At a desk: what this thread asks for, and where that got to: `desk`, `from`, `wants`, `status`, and once given `what` and `by`."""
+    """Where one asks a role: what this thread asks for, and where that got to: `role`, `matter`, `from`, `wants`, `status`, and once given `what`, `choice` and `by`."""
     id: str = field(default="", repr=False)
     """Chosen by its author."""
 
@@ -259,9 +265,9 @@ class Agent:
         """The forums this agent can write in."""
         return [Forum(**f) for f in await self._board("GET", "/v1/forums", self._grant["session"])]
 
-    async def desks(self) -> list[Desk]:
-        """The desks one can ask here, and what each has left."""
-        return [Desk(**d) for d in await self._board("GET", "/v1/desks", self._grant["session"])]
+    async def roles(self) -> list[Role]:
+        """The roles one can ask here, what each decides, and what is left of it."""
+        return [Role(**r) for r in await self._board("GET", "/v1/roles", self._grant["session"])]
 
     async def peers(self) -> list[Peer]:
         """The agents of the project."""
@@ -282,7 +288,7 @@ class Agent:
         body |= {k: v for k, v in {"title": title, "causedBy": caused_by}.items() if v}
         _check(body)
         unseen = [field for field in self._grant.get("masked", []) if field in body["data"]]
-        if (body.get("options") or "wants" in body) and unseen:
+        if (body.get("options") or "matter" in body) and unseen:
             raise ValueError(f"a person cannot decide on what is masked for them: {', '.join(unseen)}")
         same_thread = cause is not None and title is None and where == cause.forum
         thread = conversation or (cause.conversation if cause and same_thread else str(uuid.uuid4()))
@@ -290,6 +296,8 @@ class Agent:
 
     async def ask(self, message: str, to: str | Sequence[str] = "owner", options: Sequence[str] = ("approve", "reject"), data: dict[str, Any] | None = None, forum: str | None = None, title: str | None = None) -> str:
         """Asks a person, and returns at once. Their answer comes as a wake-up with `answer` set, minutes or days later."""
+        if self._grant.get("role") and "owner" in ([to] if isinstance(to, str) else to):
+            raise ValueError(f"{self.name} acts for the role {self._grant['role']}, whoever holds it: ask the role, with `request`")
         return await self.send(to=to, message=message, data=data, forum=forum, title=title, options=list(options))
 
     async def task(self, title: str, message: str, to: str | Sequence[str] = (), data: dict[str, Any] | None = None, forum: str | None = None) -> str:
@@ -299,13 +307,35 @@ class Agent:
         """
         return await self.send(to=to, message=message, data=data, forum=forum, title=title, task=True)
 
-    async def request(self, desk: str, wants: What, message: str, title: str | None = None, data: dict[str, Any] | None = None) -> str:
-        """Asks a desk for something. The answer comes as a wake-up with `grant` set, or with the reason `refused`."""
-        return await self.send(message=message, data=data, forum=desk, title=title or _headline(message), wants=wants)
+    async def request(
+        self, role: str, matter: str | None, message: str, wants: What | None = None, options: Sequence[str] | None = None,
+        title: str | None = None, data: dict[str, Any] | None = None,
+    ) -> str:
+        """Asks a role for what this agent may not decide itself. The answer comes as a wake-up with `grant` set, or with the reason `refused`.
+
+        Without a `matter`, no rule covers the question and a person decides, on `options`. `data`: all that the answer has to hold for, such as the words to publish.
+        """
+        known = next((r for r in await self.roles() if r.name == role), None)
+        if known is None:
+            raise ValueError(f"there is no role {role} to ask in {self.project}")
+        rule = next((m for m in known.decides if m["matter"] == matter), None)
+        if (options is None) if matter is None else (rule is None):
+            raise ValueError(f"{role} decides on {', '.join(m['matter'] for m in known.decides) or 'nothing by name'}: name one of them, or give options to choose from")
+        is_nothing = wants is not None and (wants <= 0 if isinstance(wants, (int, float)) else len(wants) == 0)
+        if rule and (("unit" in rule) != (wants is not None) or is_nothing):
+            raise ValueError(f"say how much, in {rule['unit']}, or which" if "unit" in rule else f"{matter} is a yes or a no: ask for no amount")
+        if rule and bool(rule.get("choice")) != bool(options):
+            raise ValueError(f"{matter} is a choice: give the options" if rule.get("choice") else f"{matter} is not a choice between options")
+        asked = {k: v for k, v in {"matter": matter, "wants": wants, "options": options and list(options)}.items() if v is not None}
+        return await self.send(message=message, data=data, forum=_where_to_ask(role), title=title or _headline(message), **asked)
+
+    async def tell(self, role: str, message: str, title: str | None = None, data: dict[str, Any] | None = None) -> str:
+        """Lets a role know of something, and expects nothing back: its agent reads it, and so does the person who holds it."""
+        return await self.send(message=message, data=data, forum=_where_to_ask(role), title=title or _headline(message))
 
     async def give_back(self, grant: Grant, message: str = "") -> str:
-        """What a desk gave and is not needed any more. The next in the line gets it."""
-        return await self.send(message=message, forum=grant.desk, conversation=grant.conversation, returns=True)
+        """What a role gave and is not needed any more. The next in the line gets it."""
+        return await self.send(message=message, forum=_where_to_ask(grant.role), conversation=grant.conversation, returns=True)
 
     async def retract(self, ref: str, what_is_true: str) -> str:
         """Takes back something this agent wrote. Whoever heard it, or something said because of it, is told what is true."""
@@ -509,14 +539,24 @@ class Agent:
         self._grant = await self._board("POST", "/v1/agents", self._key, self._registration)
 
     async def _board(self, method: str, path: str, credential: str, body: Any = None) -> Any:
-        for attempt in range(9):
-            response = await self._http.request(method, self._url + path, headers={"authorization": f"Bearer {credential}"}, json=body)
-            if response.status_code != 503:
-                break
-            await asyncio.sleep(min(0.2 * 2**attempt, 3))  # the project is being opened again
+        for attempt in range(AWAY + 1):
+            try:
+                response = await self._http.request(method, self._url + path, headers={"authorization": f"Bearer {credential}"}, json=body)
+                if response.status_code != 503 or attempt >= 8:
+                    break
+            except httpx.TransportError:
+                # That the board restarts is no reason for this agent to fail at what it has in hand. To join is another matter: the address can be wrong
+                if method != "GET" or attempt == AWAY:
+                    raise
+            await asyncio.sleep(min(0.2 * 2**attempt, 3))  # or the project is being opened again
         if response.is_error:
             raise BoardError(response.status_code, _reason(response))
         return response.json()
+
+
+def _where_to_ask(role: str) -> str:
+    """Where one asks a role is a forum of its own."""
+    return f"role.{role}"
 
 
 def _topic(forum: str) -> str:

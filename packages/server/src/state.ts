@@ -41,7 +41,7 @@ export type State = {
   resting: Map<string, Set<string>>
   /** Work that one agent at a time has in hand, by the thread it opened. */
   tasks: Map<string, Task>
-  /** Requests at desks, by thread. The register of the desk has them as well, with those of the other projects. */
+  /** Requests to roles, by thread. The register has them as well, with those of the other projects. */
   entries: Map<string, Entry>
   /** Deliveries that were given again: how many times, and why the last time. */
   again: Map<string, { round: number; reasons: string[] }>
@@ -92,13 +92,15 @@ export type Agent = {
   waitsForOthers?: boolean
   /** The only forums it can write in. Without it, all those it can read. */
   writes?: string[]
-  /** It keeps this desk: it reads and writes at its counter, and nowhere else. */
-  desk?: string
+  /** It acts for whoever holds this role, and `owner` is who answers for that right now. */
+  role?: string
+  /** It only answers for its role here: it reads and writes where one asks it, and nowhere else. */
+  guest?: true
   registeredAt: number
   stopped?: { by: string; at: number; reason: string }
 }
-/** Keyed `person:dana`. `guest`: only there for a desk they own, and sees its counter and nothing else. */
-export type Person = { name: string; since: number; guest?: true }
+/** Keyed `person:dana`. `guest`: only there for the roles they hold, and sees what is asked of those and nothing else. `through`: a member for as long as a role with agents here is theirs. */
+export type Person = { name: string; since: number; guest?: true; through?: 'role' }
 /** What an agent asked a person. When it asked several, the first answer counts. */
 export type Request = { ref: string; from: string; people: string[]; options: string[]; at: number; /** What it was about was withdrawn before anybody answered. */ withdrawn?: true; answer?: { ref: string; by: string; choice: string; at: number } }
 export type Message = { ref: string; forum: string; at: number; sender: string; conversation: string; title?: string; to: string[]; text: string; data: Record<string, unknown> }
@@ -140,7 +142,7 @@ const push = <K, V>(map: Map<K, V[]>, key: K, value: V) => void (map.get(key)?.p
 const include = <K, V>(map: Map<K, Set<V>>, key: K, value: V) => void (map.get(key)?.add(value) ?? map.set(key, new Set([value])))
 
 export function applyRegistry(state: State, { key, value }: RegistryRecord) {
-  if (value.type === 'person') return void state.people.set(key, { name: value.name, since: value.since, guest: value.guest })
+  if (value.type === 'person') return void state.people.set(key, { name: value.name, since: value.since, guest: value.guest, through: value.through })
   const { type: _, ...agent } = value
   state.agents.set(agent.name, agent)
 }
@@ -264,11 +266,20 @@ function applyMatch(state: State, { ref, scores, deliveries, tell, at }: Match) 
   if (tell) for (const agent of tell.agents) state.held.set(deliveryKey(agent, tell.correction), { ref: tell.correction, agent, held: 'correction' })
 }
 
-function applyRelease(state: State, { ref, agent, at, reasons, again, entry }: Release) {
-  const key = deliveryKey(agent, ref)
+/** A request goes on without a new post: to a person who has to decide, or from one who does not have to any more. */
+function passOn(state: State, { ref, agent, reasons, options, instead }: Release) {
+  const decision = state.decisions.get(ref)!, others = decision.deliveries.filter(d => d.agent !== instead && d.agent !== agent)
+  if (instead) state.held.delete(deliveryKey(instead, ref))
+  state.requests.delete(ref)
+  state.decisions.set(ref, { ...decision, options, deliveries: isPerson(agent) ? [...others, { agent, reasons, mode: 'mailbox' }] : others })
+}
+
+function applyRelease(state: State, release: Release) {
+  const { ref, agent, at, reasons, again, entry, options, instead } = release, key = deliveryKey(agent, ref)
   state.held.delete(key)
-  const decision = state.decisions.get(ref)!
   if (entry) moveEntry(state, entry)
+  if (options || instead) passOn(state, release)
+  const decision = state.decisions.get(ref)!
   if (again) {
     // Receipts and decisions are in two logs: the round says which time a receipt is about, in whatever order they are read
     state.again.set(key, { round: (state.again.get(key)?.round ?? 0) + 1, reasons })

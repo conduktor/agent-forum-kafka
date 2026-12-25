@@ -4,7 +4,9 @@ import type { Entry } from './register.ts'
 import type { Decision } from './route.ts'
 import type { Delivery, State, Task } from './state.ts'
 import { deliveryKey, isOngoing, openerOf, outcomeOf, restsOn, threadKey, wakesInConversation } from './state.ts'
-import { TRIES } from './desk.ts'
+import { TRIES } from './register.ts'
+import { originOf } from './role.ts'
+import { roleOf } from './policy.ts'
 import { heirsOf } from './tasks.ts'
 import type { View } from './trace.ts'
 import { decisionsIn } from './trace.ts'
@@ -15,7 +17,7 @@ import { decisionsIn } from './trace.ts'
  * offline. away: it went on in another thread, which is not over. reply: it ends on a question to a person. When nobody
  * has anything left to do: closed if a person said so, answered if whoever asked was written back to, silent if not, or if it ends on a question that
  * nobody came back on, noted if it was a report that expects no answer, wrong if a person marked what started it as wrong.
- * A task is done when whoever has it says so, and not before. A request at a desk waits in line, is given, refused, or
+ * A task is done when whoever has it says so, and not before. A request to a role waits in line, is given, refused, or
  * was given and came back.
  */
 export type ThreadStatus = 'matching' | 'nobody' | 'person' | 'stuck' | 'silent' | 'moving' | 'paused' | 'away' | 'reply' | 'closed' | 'answered' | 'noted' | 'wrong' | 'done' | 'line' | 'given' | 'refused' | 'returned' | 'withdrawn'
@@ -36,8 +38,9 @@ export type Thread = {
   restsOn?: string
   /** Work that one agent at a time has: who has it, who had it before, what it is a part of and what it was split into, by the post that opens each. */
   task?: Pick<Task, 'ref' | 'by' | 'status' | 'holder' | 'named' | 'had' | 'result'> & { parent?: string; parts: { ref: string; status: Task['status'] | 'wrong'; holder?: string }[] }
-  /** A request at a desk. */
+  /** A request to a role, and the post of another thread that it came from. */
   entry?: Entry
+  origin?: string
   /** Its messages, oldest first. The first one says what it is about, the last one where it got to. */
   refs: string[]
   agents: string[]
@@ -49,7 +52,7 @@ export type Thread = {
 /** Said twice, by a retry or a double click: the first one did the work. */
 const REPEATS = new Set(['duplicate', 'already-answered', 'already-marked'])
 /** It changed nothing: the task or the request of the thread goes on without it. The post says why. */
-const HARMLESS = new Set(['not-there', 'parts-open', 'not-the-holder', 'not-the-keeper', 'nothing-to-settle', 'already-used'])
+const HARMLESS = new Set(['not-there', 'parts-open', 'not-the-holder', 'not-for-you', 'nothing-to-settle', 'already-used'])
 
 const problemOf = (state: State, { ref, suppressed, unknown, deliveries }: Decision): Thread['problem'] => {
   if (suppressed && HARMLESS.has(suppressed)) return
@@ -61,6 +64,7 @@ const problemOf = (state: State, { ref, suppressed, unknown, deliveries }: Decis
     if (outcome === 'failed') return { ref, agent: delivery.agent, why: state.work.get(deliveryKey(delivery.agent, ref))?.error ?? 'failed' }
     if (outcome === 'abandoned') return { ref, agent: delivery.agent, why: 'abandoned' }
     if (delivery.held === 'correction') continue // told when it is let back in
+    if (outcome === 'dropped' && state.agents.get(delivery.agent)?.guest) continue // it only answers for its role, and the post says so. The thread goes on without it
     if (outcome === 'held' || outcome === 'dropped') return { ref, agent: delivery.agent, why: delivery.held! }
   }
 }
@@ -125,10 +129,10 @@ function settledBy(state: State, policy: Policy, thread: string, parts: Task[], 
     return task.reminded ? forgot(holder, task.ref) : ['moving', [holder]]
   }
   if (entry?.status === 'open') {
-    const keeper = policy.forums.find(f => f.name === entry.desk)?.desk?.keeper ?? entry.desk
-    if (entry.retry && entry.missed! >= TRIES) return ['stuck', [keeper], { ref: entry.ref, agent: keeper, why: 'empty-promises' }]
-    if (wakesInConversation(state, keeper, ...placeOf(state, entry.ref)) >= policy.wakeups.perThread) return ['stuck', [keeper], { ref: entry.ref, agent: keeper, why: 'thread-cap' }]
-    return state.again.get(deliveryKey(keeper, entry.ref))?.reasons.includes('reminder') ? forgot(keeper, entry.ref) : state.delivered.get(keeper)?.has(entry.ref) ? ['moving', [keeper]] : ['paused', [keeper]]
+    const agent = policy.forums.find(f => f.counter?.role === entry.stands)?.counter?.agent ?? entry.stands
+    // What nobody can give, no other one can give either
+    if (entry.retry && entry.missed! >= TRIES) return ['stuck', [agent], { ref: entry.turn, agent, why: 'empty-promises' }]
+    return state.delivered.get(agent)?.has(entry.turn) && isRunning(agent) ? ['moving', [agent]] : ['paused', [agent]]
   }
   if (entry?.status === 'held') return ['given', [entry.by!]]
   if (entry && entry.status !== 'asked') return [entry.status, []]
@@ -168,6 +172,8 @@ export function threadsOf(state: State, policy: Policy, isRunning: (agent: strin
       : holdingUp ? ['away', open([holdingUp], 'asked', 'running', 'waiting')]
       : settled ?? dangling(state, decisions, caused)
       ?? [ending(state, decisions, decisions.flatMap(d => caused.get(d.ref) ?? []).filter(d => threadKey(d.forum, d.conversation) !== threadKey(forum, id))), []]
+    // Told to a role, and nothing asked: that it was read is all there is to it
+    const isTold = roleOf(forum) !== undefined && !entry && ['silent', 'nobody'].includes(status)
     const everyone = [...new Set(decisions.flatMap(d => [d.sender, ...d.deliveries.map(x => x.agent)]))]
     const at = decisions.map(d => state.messages.get(d.ref)?.at ?? d.at)
     const refs = new Set(decisions.map(d => d.ref))
@@ -175,7 +181,7 @@ export function threadsOf(state: State, policy: Policy, isRunning: (agent: strin
     /** Nobody takes it: it is back with the person it is for. */
     const back = isPerson(asker) ? asker : personOf(state.agents.get(asker)?.owner ?? '')
     return {
-      id, forum, status, on: status === 'nobody' && on.length === 0 ? [back] : on, problem: status === 'stuck' ? (forgotten ?? problem) : undefined, away: status === 'away' ? holdingUp?.ref : status === 'silent' ? beyond.at(-1)?.ref : undefined,
+      id, forum, status: isTold ? 'noted' : status, on: status === 'nobody' && on.length === 0 ? [back] : on, problem: status === 'stuck' ? (forgotten ?? problem) : undefined, away: status === 'away' ? holdingUp?.ref : status === 'silent' ? beyond.at(-1)?.ref : undefined,
       markedBy: decisions.map(d => state.corrections.get(d.ref)?.by).find(by => by),
       restsOn: decisions.map(d => restsOn(state, d.ref)).find(ref => ref && !refs.has(ref)),
       task: task && {
@@ -183,7 +189,7 @@ export function threadsOf(state: State, policy: Policy, isRunning: (agent: strin
         parent: (ref => (seen(ref) ? ref : undefined))(task.parent && state.tasks.get(task.parent)!.ref),
         parts: parts.map(t => ({ ref: t.ref, status: state.corrections.has(t.ref) ? 'wrong' : t.status, holder: t.holder })),
       },
-      entry,
+      entry, origin: (ref => (seen(ref) ? ref : undefined))(entry && originOf(state, policy, entry.ref)),
       refs: decisions.map(d => d.ref),
       agents: everyone.filter(e => !isPerson(e)), people: everyone.filter(isPerson),
       startedAt: Math.min(...at), lastAt: Math.max(...at),

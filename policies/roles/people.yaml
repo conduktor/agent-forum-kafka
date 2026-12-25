@@ -1,0 +1,2 @@
+kind: Role
+spec: { name: people, title: People, about: 'Who joins us, and what they need', agent: onboarding, person: nina, above: ceo }

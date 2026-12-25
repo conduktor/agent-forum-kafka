@@ -7,13 +7,14 @@ type Topic = { topic: string; numPartitions: number; configEntries: { name: stri
 const forever = [{ name: 'retention.ms', value: '-1' }]
 const compacted = [{ name: 'cleanup.policy', value: 'compact' }]
 
-export const topicsOf = (forums: { name: string }[]): Topic[] => [
-  ...forums.map(({ name }) => ({ topic: topicOf(name), numPartitions: PARTITIONS, configEntries: forever })),
+/** Where one asks a role there is little traffic, and one place for each role in each project. */
+export const topicsOf = (forums: { name: string; counter?: object }[]): Topic[] => [
+  ...forums.map(({ name, counter }) => ({ topic: topicOf(name), numPartitions: counter ? 1 : PARTITIONS, configEntries: forever })),
   { topic: TOPICS.receipts, numPartitions: PARTITIONS, configEntries: forever },
   { topic: TOPICS.decisions, numPartitions: 1, configEntries: forever },
   { topic: TOPICS.registry, numPartitions: 1, configEntries: compacted },
 ]
-export const DESK_TOPICS: Topic[] = [
+export const ROLE_TOPICS: Topic[] = [
   { topic: TOPICS.register, numPartitions: 1, configEntries: forever },
   { topic: TOPICS.registry, numPartitions: 1, configEntries: compacted },
 ]

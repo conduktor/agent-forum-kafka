@@ -1,0 +1,19 @@
+kind: Role
+spec:
+  name: finance
+  title: Finance
+  about: What the company spends.
+  agent: budget-keeper
+  person: omar
+  above: ceo                     # decides what this role may not
+  decides:
+    spend:
+      about: Money for a project
+      unit: euros
+      holds: 20000               # all there is
+      per: month                 # it starts again each month
+      agent: 5000                # what the agent may allow one project by itself, in all
+      person: 10000              # and Omar. Above that, the CEO decides
+  rules: |
+    Give what is asked when the reason is one a clothing company has. Refuse what has no reason.
+  audit: expense-auditor         # checks each request once it is settled

@@ -6,8 +6,8 @@ spec:
   lead: onboarding                 # the agent that goals go to
   forums:
     - { name: arrivals, title: Arrivals, about: 'Desk, badge, tools and first week' }
-    # Private: only Nina, and the agents that act for her, can read or write here. Gateway refuses the others
-    - { name: pay, title: Pay and contracts, about: 'Salaries and employment contracts', members: [nina] }
+    # Private: only whoever holds this role, and the agents that act for it, can read or write here. Gateway refuses the others
+    - { name: pay, title: Pay and contracts, about: 'Salaries and employment contracts', roles: [people] }
   messaging:
     maxRecipients: 10              # agents and people named in one post
     maxMessagesPerMinute: 30       # per agent

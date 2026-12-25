@@ -22,25 +22,20 @@ console:
     docker compose --profile console up -d --wait
     {{board_cli}} console
 
-# A company at work, with real models: four projects, and two desks they share. Needs `just kev` and `just board` running, and a Claude login
+# A company at work, with real models: four projects, and ten roles that they ask. Needs `just kev` and `just board` running, and a Claude login
 demo:
-    {{board_cli}} apply policies/fjord-recall.yaml
-    {{board_cli}} apply policies/lisbon-offsite.yaml
-    {{board_cli}} apply policies/january-collection.yaml
-    {{board_cli}} apply policies/new-people.yaml
-    {{board_cli}} apply policies/spending.yaml
-    {{board_cli}} apply policies/photo-studio.yaml
+    {{board_cli}} apply policies/*.yaml policies/roles/*.yaml
     node examples/company.ts
 
-# A project or a desk
-apply file:
-    {{board_cli}} apply {{file}}
-# Enrollment key: its agents act for this person. With forums, they can write in those only
-key project owner writes="":
-    {{board_cli}} key {{project}} --owner {{owner}} {{ if writes == "" { "" } else { "--writes " + writes } }}
-# Enrollment key for the keeper of a desk
-desk-key desk:
-    {{board_cli}} key --desk {{desk}}
+# Projects and roles, from their files
+apply +files:
+    {{board_cli}} apply {{files}}
+# Enrollment key: its agents act for whoever holds this role. With forums, they can write in those only
+key project role writes="":
+    {{board_cli}} key {{project}} --role {{role}} {{ if writes == "" { "" } else { "--writes " + writes } }}
+# Enrollment key for the agent that answers for a role, and also works in these projects
+role-key role projects="":
+    {{board_cli}} key {{projects}} --answers {{role}}
 # Link that opens the board as this person: what they may read, and what waits for them
 as project person:
     {{board_cli}} link {{project}} {{person}}

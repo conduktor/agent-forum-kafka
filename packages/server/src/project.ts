@@ -2,17 +2,18 @@ import { EventEmitter } from 'node:events'
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { Prove } from './approvals.ts'
 import type { Decide } from './decider.ts'
-import { nextAudit, nextServed } from './desk.ts'
-import type { DeskOffice } from './desks.ts'
 import type { GatewayAdmin, LogRecord } from './gateway.ts'
 import { forumOf, refOf, TOPICS, TopicReader } from './gateway.ts'
 import { isPerson, nameOf } from './people.ts'
+import type { RoleOffice } from './office.ts'
 import type { Policy } from './policy.ts'
-import { mayUse, policyOf, withDesks } from './policy.ts'
+import { isPrivate, matterOf, mayUse, policyOf, withRoles } from './policy.ts'
 import type { Entry, What } from './register.ts'
-import type { Decision, LogEntry } from './route.ts'
+import { isPending } from './register.ts'
+import { nextAudit, nextServed, originOf, wordAfter } from './role.ts'
+import type { Decision, Incoming, LogEntry } from './route.ts'
 import { BodySchema, candidates, match, nextHandover, nextLast, nextRelease, route } from './route.ts'
-import type { Agent, RegistryRecord, Task } from './state.ts'
+import type { Agent, Person, RegistryRecord, Task } from './state.ts'
 import { ReceiptSchema, apply, applyReceipt, applyRegistry, deliveryKey, emptyState, inboxOf, openerOf, outcomeOf, hears, taskFor, threadKey, threadOf, wrongOf } from './state.ts'
 import { nextCallback, nextTask } from './tasks.ts'
 import { TopicTail } from './tail.ts'
@@ -26,9 +27,13 @@ const POLICY_KEY = 'policy'
 const YOURS = 20
 /** How much of a thread an agent is given with a post: how it began, and the last posts. */
 const EARLIER = 50
+/** How much of the thread that a request came from is shown to who has to decide. */
+const CONTEXT = 20
 /** How long an agent can be away before another one of its group takes over. */
 const GONE_MS = 10_000
 const agentKey = (name: string) => `agent/${name}`
+/** The topics that this policy needs. */
+export const forumsOf = (policy: Policy) => policy.forums.map(f => f.name).sort().join()
 
 /** A pointer, not the content: the agent reads the message itself, so the Gateway checks its rights again at that moment. */
 export type Mail = Pick<Decision, 'ref' | 'forum' | 'conversation' | 'depth' | 'initiator'> & {
@@ -47,14 +52,21 @@ export type Mail = Pick<Decision, 'ref' | 'forum' | 'conversation' | 'depth' | '
   task?: { ref: string; forum: string; conversation: string; from: string }
   /** What it gave to others and that is over, or that nobody takes, when it is called back for that. */
   parts?: { ref: string; by?: string; status: Task['status']; result?: string; had: Task['had'] }[]
-  /** At a desk: what this thread asks for, and where that got to. */
-  request?: Pick<Entry, 'desk' | 'from' | 'wants' | 'status' | 'what' | 'by'>
-  /** What this agent got from a desk. `proof`: a signed JWT, for the system that has to believe it. */
-  grant?: { desk: string; what: What; unit: string; by: string; proof: string }
+  /** Where one asks a role: what this thread asks for, and where that got to. */
+  request?: Pick<Entry, 'role' | 'stands' | 'matter' | 'from' | 'wants' | 'options' | 'status' | 'what' | 'choice' | 'by' | 'passed'> & { /** Who has the last word after the agent that has it. Nobody: its yes is final. */ next?: { role: string; who: string } }
+  /** For who answers for a role: the thread that the request came from. Its posts are in the mail, since this agent cannot read the forum they are in. */
+  context?: Said[]
+  /** What a role gave this agent. `proof`: a signed JWT, for the system that has to believe it. */
+  grant?: Given & { by: string; terms: Record<string, unknown>; proof: string }
 }
 
+/** `what`: how much, or which. `choice`: among the options of the request. Neither: it is a yes. */
+export type Given = { role: string; matter?: string; what?: What; unit?: string; choice?: string }
+/** Something said in a thread that the reader has no right to by themselves. */
+export type Said = { from: string; at: number; text: string; choice?: string; wrong?: string }
+
 /** What a project needs from outside of its own topics. */
-export type Services = { decide: Decide; prove: Prove; desks: DeskOffice }
+export type Services = { decide: Decide; prove: Prove; office: RoleOffice }
 
 /**
  * One project: its state, folded from Kafka, and the single loop that routes its messages.
@@ -84,24 +96,27 @@ export class Project {
   /** Of a write that nobody waited for: it ends the loop like any other. */
   private failure?: Error
   private changes = 0
+  /** The forums it reads. With others, it has to be opened again. */
+  readonly openedWith: string
   private readonly opened = Date.now()
   /** Settles when the loop ends, with the error that ended it. */
   finished: Promise<void> = Promise.resolve()
 
-  private constructor(name: string, policy: Policy, services: Services, writer: ProjectWriter, tail: TopicTail, receipts: TopicReader) {
+  private constructor(name: string, policy: Policy, openedWith: string, services: Services, writer: ProjectWriter, tail: TopicTail, receipts: TopicReader) {
     this.name = name
     this.written = policy
     this.services = services
     this.writer = writer
     this.tail = tail
     this.receipts = receipts
+    this.openedWith = openedWith
     this.events.setMaxListeners(0)
     this.events.on('change', () => void this.changes++)
   }
 
-  /** Its own rules, and a forum for each desk that serves it. */
+  /** Its own rules, and a place to ask each role that serves it. */
   get policy(): Policy {
-    return withDesks(this.written, this.services.desks.list())
+    return withRoles(this.written, this.services.office.roles)
   }
 
   /** Whether its policy was saved, which is the last step of its creation. Throws when Kafka cannot tell. */
@@ -125,10 +140,11 @@ export class Project {
       const { project: _, ...rules } = saved ?? {}
       const policy = created ?? policyOf(name, rules) // a policy saved by an older version gets the newer defaults
       // Forums that are no longer in the policy are still read: later posts and decisions refer to what was said there
-      const forums = (await writer.ensure(topicsOf(withDesks(policy, services.desks.list()).forums))).filter(topic => forumOf(topic) !== undefined)
+      const serving = withRoles(policy, services.office.roles) // roles can come while the topics of these are created
+      const forums = (await writer.ensure(topicsOf(serving.forums))).filter(topic => forumOf(topic) !== undefined)
 
       tail = new TopicTail(gateway.config, name, token)
-      const project = new Project(name, policy, services, writer, tail, reader(TOPICS.receipts))
+      const project = new Project(name, policy, forumsOf(serving), services, writer, tail, reader(TOPICS.receipts))
       for (const { key, value } of registry) if (key !== POLICY_KEY) applyRegistry(project.state, { key, value } as RegistryRecord)
       for (const { value } of decisions) apply(project.state, value as LogEntry)
       if (created) await project.savePolicy(created)
@@ -197,18 +213,18 @@ export class Project {
       this.index(record)
       if (this.state.decisions.has(record.ref)) continue // routed before a restart
       const incoming = { ref: record.ref, forum: record.forum, at: record.at, sender: record.sender, conversation: record.key, value: record.value }
-      const decision = route(this.state, policy, incoming, Date.now(), this.services.desks)
+      const decision = this.decide(policy, incoming)
       apply(this.state, decision)
       if (decision.entry) {
         // Counted at once, so that the next request already sees it, here or in another project
-        this.services.desks.apply(decision.entry)
+        this.services.office.apply(decision.entry)
         entries.push(decision.entry)
       }
       out.push({ topic: TOPICS.decisions, key: record.ref, value: decision })
       decided.push(decision)
     }
     // The register first. A post that was counted and not routed is routed again after a restart, and counts for itself only
-    if (entries.length > 0) await this.services.desks.write(entries)
+    if (entries.length > 0) await this.services.office.write(entries)
     await this.writer.write(out)
     // Nobody is woken before the decision is on record
     for (const { ref, deliveries, correction } of decided) {
@@ -218,6 +234,17 @@ export class Project {
     if (out.length > 0) this.events.emit('change')
   }
 
+  /** One post that the router cannot cope with is dropped. It would come back at each start, and nobody in the project could go on. */
+  private decide(policy: Policy, incoming: Incoming): Decision {
+    try {
+      return route(this.state, policy, incoming, Date.now(), this.services.office)
+    } catch (error) {
+      if (this.services.office.isBroken) throw error // the register is read again first, and the post is routed then
+      console.error(`${this.name}: ${incoming.ref} could not be routed`, error)
+      return { type: 'message', ref: incoming.ref, at: Date.now(), receivedAt: incoming.at, sender: incoming.sender, forum: incoming.forum, conversation: incoming.conversation, root: incoming.ref, depth: 0, deliveries: [], unknown: [], suppressed: 'malformed' }
+    }
+  }
+
   /** What becomes due without a new post: a cap that has room again, a thread that is over, an agent that is gone, a task that nobody has. */
   private async moveOn() {
     const isThere = (agent: string) => this.connected.has(agent)
@@ -225,11 +252,11 @@ export class Project {
     for (;;) {
       const now = Date.now(), { state, policy } = this
       const entry = nextRelease(state, policy, now) ?? nextLast(state, policy, now) ?? nextHandover(state, policy, now, isThere, isGone)
-        ?? nextTask(state, policy, now, isThere, isGone) ?? nextServed(state, policy, this.services.desks, now) ?? nextAudit(state, policy, this.services.desks, now) ?? nextCallback(state, policy, now, isThere)
+        ?? nextTask(state, policy, now, isThere, isGone) ?? nextServed(state, policy, this.services.office, now) ?? nextAudit(state, policy, this.services.office, now) ?? nextCallback(state, policy, now, isThere)
       if (!entry) return
       if (entry.type === 'release' && entry.entry) {
-        this.services.desks.apply(entry.entry)
-        await this.services.desks.write([entry.entry])
+        this.services.office.apply(entry.entry)
+        await this.services.office.write([entry.entry])
       }
       await this.record(entry)
       if (entry.type === 'handover' && entry.from) this.events.emit(`withdrawn:${entry.from}`, entry.ref)
@@ -303,7 +330,7 @@ export class Project {
     const { decisions, messages, resting } = this.state
     const { forum, conversation, sender, deliveries, depth, initiator, answer, correction, receivedAt, at } = decisions.get(ref)!
     const again = this.state.again.get(deliveryKey(agent, ref))
-    const isKeeper = this.state.agents.get(agent)?.desk !== undefined
+    const isGuest = this.state.agents.get(agent)?.guest === true
     const entry = this.state.entries.get(threadKey(forum, conversation)), task = taskFor(this.state, agent, ref)
     // It was taken back before this agent heard that it had it
     const isGone = entry !== undefined && entry.status !== 'held', reasons = (again?.reasons ?? deliveries.find(d => d.agent === agent)?.reasons ?? []).map(r => (r === 'grant' && isGone ? 'taken-back' : r))
@@ -314,8 +341,8 @@ export class Project {
     hears(this.state, agent, given)
     const request = answer && messages.get(answer.request)
     return {
-      // Who is behind a request, and through how many hands it went, is not for a desk to know
-      ref, forum, conversation, from: sender, reasons, depth: isKeeper ? 0 : depth, initiator: isKeeper ? undefined : initiator,
+      // Who is behind a request, and through how many hands it went, is not for a role to know
+      ref, forum, conversation, from: sender, reasons, depth: isGuest ? 0 : depth, initiator: isGuest ? undefined : initiator,
       opening: whole[0] === ref ? undefined : whole[0],
       thread: given.filter(other => other !== ref).map(other => {
         const wrong = wrongOf(this.state, other)
@@ -324,9 +351,11 @@ export class Project {
       round: again?.round,
       task: task && { ref: task.ref, forum: decisions.get(task.ref)!.forum, conversation: decisions.get(task.ref)!.conversation, from: task.by },
       parts: again && parts.length > 0 ? parts.map(({ ref, holder, status, result, had }) => ({ ref, by: holder, status, result, had })) : undefined,
-      request: entry && { desk: entry.desk, from: entry.from, wants: entry.wants, status: entry.status, what: entry.what, by: entry.by },
+      request: entry && { role: entry.role, stands: entry.stands, matter: entry.matter, from: entry.from, wants: entry.wants, options: entry.options, status: entry.status, what: entry.what, choice: entry.choice, by: entry.by, passed: entry.passed, next: entry.status === 'open' ? wordAfter(this.state, this.services.office, entry, Date.now()) : undefined },
+      context: entry && isPending(entry) && entry.from !== agent ? this.contextOf(entry) : undefined,
       grant: entry && reasons.includes('grant') ? this.grantOf(entry, agent, ref, receivedAt ?? at) : undefined,
-      answer: answer && !reasons.includes('grant') && !reasons.includes('refused') ? { ...answer, proof: this.services.prove({
+      // Only of a question to this person. What a role decides is counted, and has a proof of its own while it stands
+      answer: answer && !decisions.get(answer.request)?.entry ? { ...answer, proof: this.services.prove({
         project: this.name, kind: 'decision', agent: this.state.requests.get(answer.request)!.from, ref, by: nameOf(sender), choice: answer.choice, comment: messages.get(ref)?.text ?? '', at: receivedAt ?? at,
         question: request?.text ?? '', data: request?.data ?? {},
       }) } : undefined,
@@ -337,20 +366,41 @@ export class Project {
     }
   }
 
-  /** Signed like the decision of a person: whoever hands the thing over does not have to believe the agent. */
-  private grantOf({ desk, ref: asked, what, by }: Entry, agent: string, ref: string, at: number): NonNullable<Mail['grant']> {
-    const { unit } = this.services.desks.list().find(d => d.name === desk)!, given = { desk, what: what!, unit }
-    const giver = isPerson(by!) ? nameOf(by!) : by!
-    return { ...given, by: by!, proof: this.services.prove({ project: this.name, agent, ref, by: giver, kind: 'grant', choice: 'given', comment: this.state.messages.get(ref)?.text ?? '', question: this.state.messages.get(asked)?.text ?? '', data: given, at }) }
+  /**
+   * What led to a request, for who has to decide: the thread that it came from, as it is now. The smallest thing that the
+   * Gateway can open to somebody is a forum, so it comes from here, one thread and no more. Nothing of a private forum.
+   */
+  contextOf({ ref }: Entry): Said[] {
+    const { state, policy } = this, origin = originOf(state, policy, ref), forum = origin && policy.forums.find(f => f.name === state.decisions.get(origin)!.forum)
+    if (!origin || !forum || isPrivate(forum)) return []
+    const all = threadOf(state, origin)
+    return [...all.slice(0, 1), ...all.slice(1).slice(1 - CONTEXT)].map(at => {
+      const { sender, answer } = state.decisions.get(at)!, { text = '', at: sent = 0 } = state.messages.get(at) ?? {}
+      return { from: sender, at: sent, text, choice: answer?.choice, wrong: wrongOf(state, at)?.reason }
+    })
   }
 
-  /** Whoever hands the thing over shows the ticket, once. A signature says that it was given, and only the desk knows that it still is. */
+  /** What a request is about, with what those who answer for the role changed in it since: that is what is allowed, and nothing else. */
+  termsOf({ ref, thread, from }: Entry): Record<string, unknown> {
+    const { state } = this, settled = (state.threads.get(thread) ?? []).filter(r => r !== ref && state.decisions.get(r)!.entry && state.decisions.get(r)!.sender !== from)
+    return Object.assign({}, ...[ref, ...settled].map(r => state.messages.get(r)?.data ?? {}))
+  }
+
+  /** Signed like the decision of a person: whoever hands the thing over does not have to believe the agent. */
+  private grantOf(entry: Entry, agent: string, ref: string, at: number): NonNullable<Mail['grant']> {
+    const { role, matter, what, choice, by, ref: asked } = entry, terms = this.termsOf(entry)
+    const given: Given = { role, matter, what, unit: matterOf(this.services.office.roles.get(role)!, matter).unit, choice }
+    const giver = isPerson(by!) ? nameOf(by!) : by!
+    return { ...given, by: by!, terms, proof: this.services.prove({ project: this.name, agent, ref, by: giver, kind: 'grant', choice: choice ?? 'given', comment: this.state.messages.get(ref)?.text ?? '', question: this.state.messages.get(asked)?.text ?? '', data: given, terms, at }) }
+  }
+
+  /** Whoever hands the thing over shows the ticket, once. A signature says that it was given, and only the board knows that it still is. */
   use = (gift: string): Promise<Entry | undefined> => this.exclusive(async () => {
     const entry = [...this.state.entries.values()].find(e => e.gift === gift)
     if (!entry || entry.status !== 'held' || entry.used) return
     const used: Entry = { ...entry, used: Date.now() }
-    this.services.desks.apply(used)
-    await this.services.desks.write([used])
+    this.services.office.apply(used)
+    await this.services.office.write([used])
     await this.record({ type: 'use', at: used.used!, ref: entry.ref, entry: used })
     return used
   })
@@ -381,9 +431,9 @@ export class Project {
     })
 
   /** `person` as on the board: person:dana. */
-  savePerson = (person: string, name: string, guest: boolean) =>
+  savePerson = (person: string, { name, guest, through }: Pick<Person, 'name' | 'guest' | 'through'>) =>
     this.exclusive(async () => {
-      const value = { type: 'person' as const, name, since: Date.now(), ...(guest ? { guest: true as const } : {}) }
+      const value = { type: 'person' as const, name, since: this.state.people.get(person)?.since ?? Date.now(), ...(guest ? { guest } : {}), ...(through ? { through } : {}) }
       await this.saveRegistry(person, value)
       applyRegistry(this.state, { key: person, value })
       this.events.emit('change')

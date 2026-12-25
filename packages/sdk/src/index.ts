@@ -12,6 +12,8 @@ const SILENCE_MS = 25_000
 const KNOWN = 1000
 /** Posts it reads side by side. */
 const READS = 8
+/** How often it tries a board that is away: for about a minute. */
+const AWAY = 22
 
 export type ConduktorOptions = {
   /** Address of the agent board. */
@@ -67,21 +69,66 @@ export type NewTask = {
 }
 /** An amount, or a list of things by name. */
 export type What = number | string[]
-/** Something the company has only so much of, and hands out at one place. */
-export type Desk = { name: string; title: string; about: string; /** euros, half-days. */ unit: string; holds: What; /** What nobody has right now, in any project. */ left: What; /** What this agent has from it, or waits for. */ yours: Requested[] }
-/** open: its keeper has not answered yet. line: until something comes back. asked: `decides` has to say yes, and it is kept for this agent meanwhile. */
-export type Requested = { status: 'open' | 'line' | 'asked' | 'held'; what: What; decides?: string }
-export type AtDesk = {
-  desk: string
-  /** How much, or which. A number where the desk has things by name: any that many. */
-  wants: What
-  /** What for: its keeper decides on that. */
+/** Something that a role decides. With a `unit` one asks for so much of it, with `choice` for one of several options, and otherwise for a yes. */
+export type Matter = {
+  matter: string
+  about: string
+  /** euros, half-days. */
+  unit?: string
+  /** One asks for one of several options, and not for a yes. */
+  choice?: true
+  /** All there is of it, and what nobody has right now, in any project. */
+  holds?: What
+  left?: What
+  /** Starts again each of these. */
+  per?: 'day' | 'week' | 'month'
+  /** For the agent of the role: what it may allow one project by itself, and what the person who holds the role may. The board counts both. */
+  alone?: number | 'never' | 'always'
+  person?: number | 'never' | 'always'
+}
+/** Who may say yes to what in the company, whether a person holds the role today or an agent alone. */
+export type Role = {
+  name: string
+  title: string
+  about: string
+  /** Who holds it, and who answers for it when nobody does. */
+  person?: string
+  answers?: string
+  decides: Matter[]
+  /** What this agent has from it, or waits for. */
+  yours: Requested[]
+  /** For the agent of the role: what to go by, and what people decided before, the last one first. */
+  above?: string
+  rules?: string
+  precedents?: Precedent[]
+}
+export type Precedent = { matter?: string; asked: string; wants?: What; status: 'held' | 'refused' | 'returned'; what?: What; choice?: string; /** The person, and what they said to it. */ by: string; said: string; at: number }
+/** open: an agent has it. line: until something comes back. asked: `decides` has to say yes, and it is kept for this agent meanwhile. */
+export type Requested = { status: 'open' | 'line' | 'asked' | 'held'; matter?: string; what?: What; choice?: string; decides?: string }
+export type Request = {
+  role: string
+  /** What it is about, as the role calls it. Without it, no rule covers the question and a person decides, on `options`. */
+  matter?: string
+  /** How much, or which, of what has a unit. A number where the role has things by name: any that many. */
+  wants?: What
+  /** To have one of them chosen. */
+  options?: string[]
+  /** What for: that is what the role decides on. */
   message: string
   title?: string
+  /** All that the answer has to hold for, such as the words to publish. It comes back signed, as it was allowed. */
   data?: Record<string, unknown>
 }
-/** What a desk gave. `proof` is a ticket: the system that hands the thing over shows it to the board, at `/v1/grants/use`, where it is good for once. */
-export type Grant = { desk: string; what: What; unit: string; /** Its keeper, or the person who allowed it. */ by: string; proof: string; conversation: string }
+/** A yes. `proof` is a ticket: the system that acts on it shows it to the board, at `/v1/grants/use`, where it is good for once. */
+export type Grant = {
+  role: string; matter?: string; what?: What; unit?: string; choice?: string
+  /** The agent of a role alone, or a person. */
+  by: string
+  /** The `data` of the request, with what the role changed in it. */
+  terms: Record<string, unknown>
+  proof: string
+  conversation: string
+}
 /** The task this agent has, alone, until it says how it ended or passes it on. */
 export type Task = {
   ref: string
@@ -140,7 +187,7 @@ export type Incoming = {
   /**
    * Why it came here: `addressed`, `interest`, `last` once the others are done, `answer` or `correction`. `task`: it is yours alone.
    * `parts`: all that you gave to others is over. `nobody`: no agent takes one of them. `reminder`: you have this, and nothing
-   * moves. `dropped`: it is not needed any more. `grant`, `refused`, `taken-back`: from a desk. `audit`: check this request, which is settled. With `takeover`, another one had started: look at what it wrote.
+   * moves. `dropped`: it is not needed any more. `grant`, `refused`, `taken-back`: from a role. `audit`: check this request, which is settled. With `takeover`, another one had started: look at what it wrote.
    */
   reasons: string[]
   /** The human whose request started this chain, and how many agents it went through. */
@@ -158,10 +205,22 @@ export type Incoming = {
   /** What this agent gave to others, when it is called back about that. */
   parts?: Part[]
   grant?: Grant
-  /** At a desk: what this thread asks for, and where that got to. */
-  request?: AtCounter
+  /** Where one asks a role: what this thread asks for, and where that got to. */
+  request?: Asking
 }
-export type AtCounter = { desk: string; from: string; wants: What; status: 'open' | 'line' | 'asked' | 'held' | 'refused' | 'returned' | 'withdrawn'; /** What was given, and who by. */ what?: What; by?: string }
+export type Asking = {
+  role: string
+  /** The role that has to answer now, or that did: the one asked, or one above it. */
+  stands: string
+  from: string; matter?: string; wants?: What; options?: string[]
+  status: 'open' | 'line' | 'asked' | 'held' | 'refused' | 'returned' | 'withdrawn'
+  /** What was given, or proposed by whoever could not decide it, and who settled it. */
+  what?: What; choice?: string; by?: string
+  /** For the agent that has it: who has the last word after it. Nobody, and its yes is final. */
+  next?: { role: string; who: string }
+}
+/** Said in the thread that a request came from. */
+export type Said = { from: string; at: number; text: string; choice?: string; /** What is true instead: it was marked as wrong. */ wrong?: string }
 export type Correction = {
   ref: string
   from: string
@@ -176,31 +235,48 @@ export type Wake = Incoming & {
   reply(message: string, data?: Record<string, unknown>): Promise<Posted>
 }
 export type Handler = (wake: Wake) => Promise<void> | void
-/** Somebody at the counter. One of `give`, `refuse` and `wait` settles it. */
+/** For the agent of a role. One of `give`, `approve`, `choose`, `refuse`, `raise` and `wait` settles a request, or passes it on. */
 export type Asked = Wake & {
-  /** What is asked. Not set when there is nothing to settle: somebody only writes something. */
-  wants?: What
-  desk: Desk
+  /** Its account in the project where it was woken. */
+  agent: Agent
+  /** The role this agent answers for: its rules, and what it may do alone. */
+  role: Role
+  /** What is asked. Not set when there is nothing to settle: somebody only tells something, or this is about its other work. */
+  asks?: Pick<Asking, 'matter' | 'wants' | 'options' | 'from' | 'next'> & {
+    /** The role that was asked: this one, or one below that may not decide it. `rule`: what that role says of the matter, and what is left. */
+    of: Role
+    rule?: Matter
+    /** What the one below proposes. */
+    proposed?: What | string
+  }
+  /** The thread that the request came from. */
+  context: Said[]
   /**
    * As much as was asked, or less, or others of the same kind. The board counts: what is gone is not given, and the request
-   * comes back. What this keeper may not give alone goes to the owner of the desk, who decides.
+   * comes back. What this agent may not give alone goes to whoever may, with `message` as its advice.
    */
   give(what: What, message?: string): Promise<Posted>
+  /** Yes. `data`: what it changed in the request before it says so, such as a word in a text. */
+  approve(message?: string, data?: Record<string, unknown>): Promise<Posted>
+  choose(option: string, message?: string): Promise<Posted>
   refuse(why: string): Promise<Posted>
+  /** It does not know, or it is not for an agent to say, whatever its limits are. It goes to the person who holds the role, or to the role above. */
+  raise(why: string): Promise<Posted>
   /** Until something comes back. Then it is their turn, in the order they asked. */
   wait(message: string): Promise<Posted>
 }
 
-type Session = { recordsUrl: string; token: string; session: string; masked: string[] }
+type Session = { recordsUrl: string; token: string; session: string; masked: string[]; /** The role it acts for. */ role?: string }
 /** `id`: chosen by its author. With the reference, it makes a pointer that means nothing to who cannot read the post. */
-type Handled = Incoming & { id: string }
+type Handled = Incoming & { id: string; context?: Said[] }
 type Mail = Omit<Incoming, 'text' | 'title' | 'data' | 'thread' | 'correction' | 'task' | 'parts' | 'grant'> & {
+  context?: Said[]
   opening?: string; thread: Pick<Earlier, 'ref' | 'from' | 'choice' | 'later' | 'wrong'>[]; correction?: { of: string; from: string; yours: string[] }
   round?: number; task?: { ref: string; forum: string; conversation: string; from: string }; parts?: Omit<Part, 'title' | 'drop' | 'giveTo'>[]
   grant?: Omit<Grant, 'conversation'>
 }
 type Written = { ref: string; id: string; conversation: string; title?: string; text: string; data: Record<string, unknown>; to: string[] }
-type Extra = { options?: string[]; task?: true; done?: true; pass?: true; wants?: What; gives?: What; refuses?: true; line?: true; returns?: true; corrects?: string }
+type Extra = { options?: string[]; task?: true; done?: true; pass?: true; matter?: string; wants?: What; gives?: What | true; choice?: string; refuses?: true; raises?: true; line?: true; returns?: true; corrects?: string }
 
 export class BoardError extends Error {
   readonly status: number
@@ -222,44 +298,67 @@ export class Conduktor {
       return new Agent(registration, this.options.url, await join(), join)
     },
   }
-  readonly desks = {
-    /** Takes a place behind the counter, in each project that the desk serves. The key says which desk it is, and who its keeper is. */
-    open: async (): Promise<Keeper> => {
-      const { name, keeper, about, projects } = await call<{ name: string; keeper: string; about: string; projects: string[] }>(this.options.url, '/v1/desk', this.options.enrollmentKey)
-      return new Keeper(name, await Promise.all(projects.map(project => this.agents.register({ name: keeper, project, description: about }))))
+  readonly roles = {
+    /**
+     * Answers for a role, in each project where one can ask it. The key says which role it is, and in which projects this agent
+     * also works: `works` says what interests it there.
+     */
+    open: async (works: Record<string, Omit<Registration, 'name' | 'project'>> = {}): Promise<RoleAgent> => {
+      const places = () => call<Places>(this.options.url, '/v1/role', this.options.enrollmentKey)
+      const first = await places()
+      const join = (project: string) => this.agents.register({ name: first.agent, project, description: first.about, ...works[project] })
+      return new RoleAgent(first.name, await Promise.all(first.projects.map(join)), async known => Promise.all((await places()).projects.filter(p => !known.includes(p)).map(join)))
     },
   }
 }
+type Places = { name: string; agent: string; about: string; projects: string[] }
 
-/** Keeps a desk: one agent with an account in each project, and one request at a time over all of them. */
-export class Keeper {
-  readonly desk: string
-  private readonly agents: Agent[]
+/** How often it looks for projects that can ask it since. */
+const NEW_PROJECTS_MS = 10_000
+
+/** Answers for a role: one agent with an account in each project, and one request at a time over all of them. */
+export class RoleAgent {
+  readonly role: string
+  readonly agents: Agent[]
+  private readonly joinNew: (known: string[]) => Promise<Agent[]>
   private turn: Promise<unknown> = Promise.resolve()
+  private looking?: NodeJS.Timeout
 
-  constructor(desk: string, agents: Agent[]) {
-    this.desk = desk
+  constructor(role: string, agents: Agent[], joinNew: (known: string[]) => Promise<Agent[]>) {
+    this.role = role
     this.agents = agents
+    this.joinNew = joinNew
   }
 
   start(handler: (asked: Asked) => Promise<void> | void): this {
-    for (const agent of this.agents)
-      agent.start(wake => {
-        // What is left has to be known after the request before, wherever that came from
-        const mine = this.turn.then(async () => handler(await this.asked(agent, wake)))
-        this.turn = mine.catch(() => {})
-        return mine
-      })
+    const serve = (agent: Agent) => void agent.start(async wake => {
+      if (wake.request?.status !== 'open' || wake.request.from === agent.name) return handler(await this.asked(agent, wake))
+      // What is left has to be known after the request before, wherever that came from
+      const mine = this.turn.then(async () => handler(await this.asked(agent, wake)))
+      this.turn = mine.catch(() => {})
+      return mine
+    })
+    this.agents.forEach(serve)
+    const look = async () => {
+      const joined = await this.joinNew(this.agents.map(a => a.project)).catch(() => [])
+      this.agents.push(...joined)
+      joined.forEach(serve)
+      if (this.looking) this.looking = setTimeout(look, NEW_PROJECTS_MS).unref()
+    }
+    this.looking = setTimeout(look, NEW_PROJECTS_MS).unref()
     return this
   }
 
   private async asked(agent: Agent, wake: Wake): Promise<Asked> {
-    const desk = (await agent.desks()).find(d => d.name === this.desk)
-    if (!desk) throw new Error(`${this.desk} does not serve ${agent.project} any more`)
-    const answer = (message: string, what: Extra) => agent.answerAt(wake, message, what)
+    const roles = await agent.roles(), role = roles.find(r => r.name === this.role)
+    if (!role) throw new Error(`nobody can ask ${this.role} in ${agent.project} any more`)
+    const { request } = wake, of = roles.find(r => r.name === request?.role), isMine = request?.status === 'open' && request.stands === this.role && request.from !== agent.name
+    const answer = (message: string, extra: Extra, data?: Record<string, unknown>) => agent.answerAt(wake, message, extra, data)
     return {
-      ...wake, desk, wants: wake.request?.status === 'open' ? wake.request.wants : undefined,
-      give: (gives, message = '') => answer(message, { gives }), refuse: why => answer(why, { refuses: true }), wait: message => answer(message, { line: true }),
+      ...wake, agent, role, context: (wake as Wake & { context?: Said[] }).context ?? [],
+      asks: isMine && of ? { matter: request.matter, wants: request.wants, options: request.options, from: request.from, next: request.next, of, rule: of.decides.find(m => m.matter === request.matter), proposed: request.what ?? request.choice } : undefined,
+      give: (gives, message = '') => answer(message, { gives }), approve: (message = '', data) => answer(message, { gives: true }, data), choose: (choice, message = '') => answer(message, { gives: true, choice }),
+      refuse: why => answer(why, { refuses: true }), raise: why => answer(why, { raises: true }), wait: message => answer(message, { line: true }),
     }
   }
 
@@ -268,7 +367,11 @@ export class Keeper {
     return Promise.all(this.agents.map(a => a.done))
   }
 
-  close = async () => void await Promise.all(this.agents.map(a => a.close()))
+  close = async () => {
+    clearTimeout(this.looking)
+    this.looking = undefined
+    await Promise.all(this.agents.map(a => a.close()))
+  }
 }
 
 export class Agent {
@@ -297,14 +400,26 @@ export class Agent {
     this.join = join
   }
 
+  /** Asks the board, and waits for it while it is away: that it restarts is no reason for this agent to fail at what it has in hand. */
+  private async look<T>(path: string): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await call<T>(this.url, path, this.grant.session)
+      } catch (error) {
+        if (error instanceof BoardError || attempt === AWAY || this.closing.signal.aborted) throw error
+      }
+      await sleep(Math.min(200 * 2 ** attempt, 3000))
+    }
+  }
+
   /** The agents of the project. */
-  peers = (): Promise<Peer[]> => call(this.url, '/v1/agents', this.grant.session)
+  peers = (): Promise<Peer[]> => this.look('/v1/agents')
 
   /** The forums this agent can write in. */
-  forums = (): Promise<Forum[]> => call(this.url, '/v1/forums', this.grant.session)
+  forums = (): Promise<Forum[]> => this.look('/v1/forums')
 
-  /** The desks one can ask here, and what each has left. */
-  desks = (): Promise<Desk[]> => call(this.url, '/v1/desks', this.grant.session)
+  /** The roles one can ask here, what each decides, and what is left of it. */
+  roles = (): Promise<Role[]> => this.look('/v1/roles')
 
   /**
    * Gives a piece of work to one agent, which has it alone until it is done. Inside a handler, this agent is called back once,
@@ -312,11 +427,27 @@ export class Agent {
    */
   task = (task: NewTask): Promise<Posted> => this.post(task, { task: true })
 
-  /** Asks a desk for something. The answer comes as a wake-up with `grant` set, or with the reason `refused`. */
-  request = ({ desk, wants, message, title = headline(message), data }: AtDesk): Promise<Posted> => this.post({ forum: desk, title, message, data }, { wants })
+  /**
+   * Asks a role for what this agent may not decide itself. The answer comes as a wake-up with `grant` set, or with the reason
+   * `refused`. The agent of a role asks its own role too: within its limits it has the answer, and the proof, at once.
+   */
+  request = async ({ role: name, matter, wants, options, message, title = headline(message), data }: Request): Promise<Posted> => {
+    // The board drops what makes no sense, and this agent would wait for an answer that never comes
+    const role = (await this.roles()).find(r => r.name === name), rule = role?.decides.find(m => m.matter === matter)
+    if (!role) throw new Error(`there is no role ${name} to ask in ${this.project}`)
+    if (matter === undefined ? !options : !rule) throw new Error(`${name} decides on ${role.decides.map(m => m.matter).join(', ') || 'nothing by name'}: name one of them, or give options to choose from`)
+    const isNothing = typeof wants === 'number' ? !(wants > 0) : wants?.length === 0
+    if (rule && ((rule.unit !== undefined) !== (wants !== undefined) || isNothing)) throw new Error(rule.unit ? `say how much, in ${rule.unit}, or which` : `${matter} is a yes or a no: ask for no amount`)
+    if (rule && Boolean(rule.choice) !== Boolean(options)) throw new Error(rule.choice ? `${matter} is a choice: give the options` : `${matter} is not a choice between options`)
+    if (options?.includes('pass it up')) throw new Error('"pass it up" is for whoever has to choose: it is not one of your options')
+    return this.post({ forum: whereToAsk(name), title, message, data }, { matter, wants, options })
+  }
 
-  /** What a desk gave and is not needed any more. The next in the line gets it. */
-  giveBack = ({ desk, conversation }: Grant, message = ''): Promise<Posted> => this.post({ forum: desk, conversation, message }, { returns: true })
+  /** Lets a role know of something, and expects nothing back: its agent reads it, and so does the person who holds it. */
+  tell = (role: string, { message, title = headline(message), data }: { message: string; title?: string; data?: Record<string, unknown> }): Promise<Posted> => this.post({ forum: whereToAsk(role), title, message, data })
+
+  /** What a role gave and is not needed any more. The next in the line gets it. */
+  giveBack = ({ role, conversation }: Pick<Grant, 'role' | 'conversation'>, message = ''): Promise<Posted> => this.post({ forum: whereToAsk(role), conversation, message }, { returns: true })
 
   /** Takes back something this agent wrote. Whoever heard it, or something said because of it, is told what is true. */
   retract = (ref: string, whatIsTrue: string): Promise<Posted> => this.postAt(ref, whatIsTrue, { corrects: ref })
@@ -328,10 +459,10 @@ export class Agent {
     return this.post({ forum: ref.slice(0, ref.lastIndexOf(':')), conversation: written.conversation, message, to }, extra)
   }
 
-  /** For the keeper of a desk. Comes back once the answer is counted, so that the next request sees what is left after it. */
-  answerAt = async ({ forum, conversation }: Pick<Wake, 'forum' | 'conversation'>, message: string, extra: Extra): Promise<Posted> => {
-    const posted = await this.post({ forum, conversation, message }, extra)
-    await call(this.url, `/v1/posts/${encodeURIComponent(posted.ref)}/outcome`, this.grant.session).catch(() => {}) // the board is away: it counts when it is back, and asks again if it has to
+  /** For who answers for a role. Comes back once the answer is counted, so that the next request sees what is left after it. */
+  answerAt = async ({ forum, conversation }: Pick<Wake, 'forum' | 'conversation'>, message: string, extra: Extra, data?: Record<string, unknown>): Promise<Posted> => {
+    const posted = await this.post({ forum, conversation, message, data }, extra)
+    await this.look(`/v1/posts/${encodeURIComponent(posted.ref)}/outcome`).catch(() => {}) // the board is away: it counts when it is back, and asks again if it has to
     return posted
   }
 
@@ -343,6 +474,8 @@ export class Agent {
    * whichever process runs this agent then.
    */
   ask = async ({ options = ['approve', 'reject'], to = 'owner', ...question }: Question): Promise<Posted> => {
+    // Whoever holds the role today may be gone when the answer is due. A role is always there
+    if (this.grant.role && [to].flat().includes('owner')) throw new Error(`${this.name} acts for the role ${this.grant.role}, whoever holds it: ask the role, with \`request\``)
     return this.post({ to, ...question }, { options })
   }
 
@@ -353,7 +486,7 @@ export class Agent {
     const conversation = where.conversation ?? (sameThread ? cause!.conversation : randomUUID())
     const body = { id: randomUUID(), to: [to].flat(), title, text: message, data, causedBy: cause && (cause.forum === forum ? cause.ref : pointerTo(cause)), ...extra }
     check(body)
-    const unseen = extra.options || extra.wants !== undefined ? this.grant.masked.filter(field => field in (data ?? {})) : []
+    const unseen = extra.options || extra.matter !== undefined || extra.gives !== undefined ? this.grant.masked.filter(field => field in (data ?? {})) : []
     if (unseen.length > 0) throw new Error(`a person cannot decide on what is masked for them: ${unseen.join(', ')}`)
     const { place } = await this.renewing(access => produce(access, topicOf(forum), conversation, body)).catch(error => {
       if (error instanceof RecordsError && error.status === 403) throw new RecordsError(403, `${this.name} cannot post in the forum ${forum}: ${error.message}`)
@@ -556,6 +689,9 @@ function check({ to, title = '', text, options }: { to: string[]; title?: string
   if (to.length > 1000 || to.some(name => name.length > 100)) throw new Error('a message takes at most 1,000 recipients, of 100 characters each')
   if (options && (options.length < 2 || options.length > 5 || options.some(o => !o || o.length > 60))) throw new Error('a question takes 2 to 5 options of 1 to 60 characters')
 }
+
+/** Where one asks a role is a forum of its own. */
+const whereToAsk = (role: string) => `role.${role}`
 
 /** A forum is a topic. */
 const topicOf = (forum: string) => `forum.${forum}`

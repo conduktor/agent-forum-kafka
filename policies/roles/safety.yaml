@@ -1,0 +1,10 @@
+kind: Role
+spec:
+  name: safety
+  title: Product safety
+  about: Whether what we sell is safe, and what the law asks of us.
+  agent: legal-reader
+  person: lea
+  above: ceo
+  decides:
+    stop-sale: { about: To take a product out of sale, agent: never }

@@ -302,9 +302,9 @@ describe('forums', () => {
     w.receipt('payroll', secret, 'started')
     const question = w.say('payroll', { to: ['person:omar'], text: 'Is there room in the budget?', causedBy: secret, ...yesNo }, 'c2', 'general').ref
     const project = { name: 'test', policy: w.policy, state: w.state } as unknown as Project
-    expect(mailboxOf([project], 'person:omar', []).open).toMatchObject([{ ref: question, because: [], wrong: undefined }])
+    expect(mailboxOf([project], 'person:omar').open).toMatchObject([{ ref: question, because: [], wrong: undefined }])
     w.say('person:nina', { corrects: secret, text: '62,000' }, 'c1', 'pay')
-    expect(JSON.stringify(mailboxOf([project], 'person:omar', []))).not.toMatch(/52,000|62,000/)
+    expect(JSON.stringify(mailboxOf([project], 'person:omar'))).not.toMatch(/52,000|62,000/)
     expect(consequencesOf(w.state, secret, { sees: forum => forum !== 'pay', got: () => true })).toBeUndefined()
     expect(traceIdea(w.state, '52,000', { sees: forum => forum !== 'pay', got: () => true })).toEqual([])
   })
@@ -316,7 +316,7 @@ describe('forums', () => {
     w.say('person:omar', { answers: second!.ref, choice: 'approve' }, 'c1', 'legal')
     w.policy.forums[1]!.members = ['nina']
     expect(w.release()).toBeUndefined()
-    expect(mailboxOf([{ name: 'test', policy: w.policy, state: w.state } as unknown as Project], 'person:omar', []).open).toEqual([])
+    expect(mailboxOf([{ name: 'test', policy: w.policy, state: w.state } as unknown as Project], 'person:omar').open).toEqual([])
   })
   it('a correction does not carry what was said in private to those who may not read it', () => {
     const w = w0().person('dana')

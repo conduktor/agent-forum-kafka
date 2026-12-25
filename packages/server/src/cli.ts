@@ -2,16 +2,17 @@
 import { parseArgs } from 'node:util'
 import { apiConfig, boardUrl, consoleConfig } from './config.ts'
 import { showInConsole } from './console.ts'
-import { loadPolicy } from './policy.ts'
+import { chainOf, loadPolicy } from './policy.ts'
 import { CONCERNED } from './route.ts'
 import type { Snapshot } from './snapshot.ts'
 import type { Carrier, Consequence } from './trace.ts'
 
-const USAGE = `board apply <policy.yaml>                     create a project or change its policy
-board apply <desk.yaml>                       create a desk or change its rules
-board key --desk <desk>                       enrollment key for the keeper of a desk
-board key <project>[,<project>] --owner <person> [--writes <forum>[,<forum>]]
-                                               enrollment key: agents registered with it act for this person, in these projects only
+const USAGE = `board apply <file.yaml> …                      create projects and roles, or change what their files say otherwise than the last time
+board key <project>[,<project>] --role <role> [--writes <forum>[,<forum>]]
+                                               enrollment key: agents registered with it act for whoever holds this role, in these projects only
+                                               --owner <person> instead: they act for this person
+board key [<project>[,<project>]] --answers <role>
+                                               for the agent that answers for the role, and also works in these projects
                                                --writes: they read like the others, and write in these forums only
 board link <project> <person>                  opens the board as this person
 board status <project>                         agents, and messages that did not go through
@@ -77,18 +78,25 @@ function printStatus({ project, limits, undecided, totals, agents, messages }: S
   if (stuck.length > 0) console.log(stuck.slice(-20).join('\n'))
 }
 
-const { positionals, values } = parseArgs({ allowPositionals: true, options: { owner: { type: 'string' }, writes: { type: 'string' }, desk: { type: 'string' }, by: { type: 'string' }, reason: { type: 'string' } } })
+const { positionals, values } = parseArgs({ allowPositionals: true, options: { owner: { type: 'string' }, writes: { type: 'string' }, role: { type: 'string' }, answers: { type: 'string' }, by: { type: 'string' }, reason: { type: 'string' } } })
 const [command, project, argument] = positionals
 
 try {
   if (command === 'apply' && project) {
-    const policy = loadPolicy(project)
-    await operator('PUT', policy.kind === 'Desk' ? '/desks' : '/policies', policy)
-    console.log(policy.kind === 'Desk' ? `${policy.spec.name}: desk applied, for ${policy.spec.serves.join(', ')}` : `${policy.spec.project}: policy applied`)
-  } else if (command === 'key' && values.desk) {
-    console.log((await operator<{ key: string }>('POST', '/keys', { desk: values.desk })).key)
+    const files = positionals.slice(1).map(loadPolicy), roles = new Map(files.filter(f => f.kind === 'Role').map(({ spec }) => [spec.name, spec]))
+    for (const { spec } of files.filter(f => f.kind === 'AgentPolicy')) {
+      await operator('PUT', '/policies', { kind: 'AgentPolicy', spec })
+      console.log(`${spec.project}: policy applied`)
+    }
+    // Those above come first, whatever the order of the files: a role needs the one that decides what it may not
+    for (const spec of [...roles.values()].sort((a, b) => chainOf(roles, a.name).length - chainOf(roles, b.name).length)) {
+      await operator('PUT', '/roles', { kind: 'Role', spec })
+      console.log(`${spec.name}: role applied, ${spec.person ? `held by ${spec.person}` : `held by nobody: ${spec.agent} runs it, and ${spec.above} answers for it`}`)
+    }
+  } else if (command === 'key' && values.answers) {
+    console.log((await operator<{ key: string }>('POST', '/keys', { role: values.answers, answers: true, projects: project?.split(',') })).key)
   } else if (command === 'key' && project) {
-    console.log((await operator<{ key: string }>('POST', '/keys', { projects: project.split(','), owner: values.owner, writes: values.writes?.split(',') })).key)
+    console.log((await operator<{ key: string }>('POST', '/keys', { projects: project.split(','), owner: values.owner, role: values.role, writes: values.writes?.split(',') })).key)
   } else if (command === 'link' && project && argument) {
     console.log(boardUrl + (await linkOf(project, argument)))
   } else if (command === 'console') {
